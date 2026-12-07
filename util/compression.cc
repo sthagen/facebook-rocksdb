@@ -9,7 +9,14 @@
 #include <bzlib.h>
 #endif  // BZIP2
 
+#include <algorithm>
+#include <initializer_list>
 #include <limits>
+#include <mutex>
+#include <type_traits>
+#include <unordered_map>
+#include <variant>
+#include <vector>
 
 #ifdef LZ4
 #include <lz4.h>
@@ -31,6 +38,9 @@
 #include "options/options_helper.h"
 #include "port/likely.h"
 #include "rocksdb/convenience.h"
+#include "rocksdb/customizable.h"
+#include "rocksdb/memory_allocator.h"
+#include "rocksdb/options.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "test_util/sync_point.h"
 #include "util/cast_util.h"
@@ -288,7 +298,7 @@ void DecompressorDict::Populate(Decompressor& from_decompressor, Slice dict) {
     dict_allocation_ = {};
     // Appropriately reject bad files with empty dictionary block.
     // It is longstanding not to write an empty dictionary block:
-    // https://github.com/facebook/rocksdb/blame/10.2.fb/table/block_based/block_based_table_builder.cc#L1841
+    // https://github.com/meta/rocksdb/blame/10.2.fb/table/block_based/block_based_table_builder.cc#L1841
     decompressor_ = std::make_unique<FailureDecompressor>(
         Status::Corruption("Decompression dictionary is empty"));
   } else {
@@ -879,7 +889,7 @@ class BuiltinLZ4CompressorV2WithDict : public CompressorWithSimpleDictBase {
 class BuiltinLZ4CompressorV2NoDict final
     : public BuiltinLZ4CompressorV2WithDict {
  public:
-  BuiltinLZ4CompressorV2NoDict(const CompressionOptions& opts)
+  explicit BuiltinLZ4CompressorV2NoDict(const CompressionOptions& opts)
       : BuiltinLZ4CompressorV2WithDict(opts, /*dict_data=*/{}) {}
 
   std::unique_ptr<Compressor> Clone() const override {
@@ -1705,6 +1715,16 @@ class BuiltinDecompressorV2OptimizeZstdWithDict final
         dict_(dict) {
   }
 #endif  // ROCKSDB_ZSTD_DDICT
+
+  // No copying allowed
+  BuiltinDecompressorV2OptimizeZstdWithDict(
+      const BuiltinDecompressorV2OptimizeZstdWithDict&) = delete;
+  BuiltinDecompressorV2OptimizeZstdWithDict& operator=(
+      const BuiltinDecompressorV2OptimizeZstdWithDict&) = delete;
+  BuiltinDecompressorV2OptimizeZstdWithDict(
+      BuiltinDecompressorV2OptimizeZstdWithDict&&) = delete;
+  BuiltinDecompressorV2OptimizeZstdWithDict& operator=(
+      BuiltinDecompressorV2OptimizeZstdWithDict&&) = delete;
 
   const char* Name() const override {
     return "BuiltinDecompressorV2OptimizeZstdWithDict";

@@ -19,16 +19,17 @@
 
 #pragma once
 
-#include <stdlib.h>
-
 #include <algorithm>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "rocksdb/advanced_options.h"
+#include "rocksdb/configurable.h"
 #include "rocksdb/customizable.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 #include "rocksdb/types.h"
@@ -146,7 +147,7 @@ class FilterPolicy : public Customizable {
 
 // Return a new filter policy that uses a bloom filter with approximately
 // the specified number of bits per key. See
-// https://github.com/facebook/rocksdb/wiki/RocksDB-Bloom-Filter
+// https://github.com/meta/rocksdb/wiki/RocksDB-Bloom-Filter
 //
 // bits_per_key: average bits allocated per key in bloom filter. A good
 // choice is 9.9, which yields a filter with ~ 1% false positive rate.

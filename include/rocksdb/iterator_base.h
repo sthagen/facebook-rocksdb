@@ -6,6 +6,7 @@
 #pragma once
 
 #include "rocksdb/cleanable.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 
@@ -17,6 +18,8 @@ class IteratorBase : public Cleanable {
   // No copying allowed
   IteratorBase(const IteratorBase&) = delete;
   void operator=(const IteratorBase&) = delete;
+  IteratorBase(IteratorBase&&) = delete;
+  void operator=(IteratorBase&&) = delete;
 
   virtual ~IteratorBase() {}
 

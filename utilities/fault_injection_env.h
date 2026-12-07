@@ -16,6 +16,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 
 #include "file/filename.h"
 #include "rocksdb/env.h"
@@ -131,8 +132,8 @@ class TestDirectory : public Directory {
  public:
   explicit TestDirectory(FaultInjectionTestEnv* env, std::string dirname,
                          Directory* dir)
-      : env_(env), dirname_(dirname), dir_(dir) {}
-  ~TestDirectory() override {}
+      : env_(env), dirname_(std::move(dirname)), dir_(dir) {}
+  ~TestDirectory() override = default;
 
   Status Fsync() override;
   Status Close() override;
@@ -147,6 +148,11 @@ class FaultInjectionTestEnv : public EnvWrapper {
  public:
   explicit FaultInjectionTestEnv(Env* base)
       : EnvWrapper(base), filesystem_active_(true) {}
+  // No copying allowed
+  FaultInjectionTestEnv(const FaultInjectionTestEnv&) = delete;
+  FaultInjectionTestEnv& operator=(const FaultInjectionTestEnv&) = delete;
+  FaultInjectionTestEnv(FaultInjectionTestEnv&&) = delete;
+  FaultInjectionTestEnv& operator=(FaultInjectionTestEnv&&) = delete;
   ~FaultInjectionTestEnv() override { error_.PermitUncheckedError(); }
 
   static const char* kClassName() { return "FaultInjectionTestEnv"; }
@@ -205,7 +211,7 @@ class FaultInjectionTestEnv : public EnvWrapper {
 
   // For every file that is not fully synced, make a call to `func` with
   // FileState of the file as the parameter.
-  Status DropFileData(std::function<Status(Env*, FileState)> func);
+  Status DropFileData(const std::function<Status(Env*, FileState)>& func);
 
   Status DropUnsyncedFileData();
 
@@ -231,7 +237,7 @@ class FaultInjectionTestEnv : public EnvWrapper {
     return filesystem_active_;
   }
   void SetFilesystemActiveNoLock(
-      bool active, Status error = Status::Corruption("Not active")) {
+      bool active, const Status& error = Status::Corruption("Not active")) {
     error.PermitUncheckedError();
     filesystem_active_ = active;
     if (!active) {
@@ -239,8 +245,8 @@ class FaultInjectionTestEnv : public EnvWrapper {
     }
     error.PermitUncheckedError();
   }
-  void SetFilesystemActive(bool active,
-                           Status error = Status::Corruption("Not active")) {
+  void SetFilesystemActive(
+      bool active, const Status& error = Status::Corruption("Not active")) {
     error.PermitUncheckedError();
     MutexLock l(&mutex_);
     SetFilesystemActiveNoLock(active, error);

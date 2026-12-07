@@ -8,8 +8,7 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #pragma once
-#include <stdint.h>
-
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -42,6 +41,13 @@ class ArenaWrappedDBIter : public Iterator {
       std::unique_ptr<ColumnFamilyData, ColumnFamilyDataUnrefDeleter>;
 
  public:
+  ArenaWrappedDBIter() = default;
+  // No copying allowed
+  ArenaWrappedDBIter(const ArenaWrappedDBIter&) = delete;
+  ArenaWrappedDBIter& operator=(const ArenaWrappedDBIter&) = delete;
+  ArenaWrappedDBIter(ArenaWrappedDBIter&&) = delete;
+  ArenaWrappedDBIter& operator=(ArenaWrappedDBIter&&) = delete;
+
   ~ArenaWrappedDBIter() override {
     if (db_iter_ != nullptr) {
       DestroyDBIter();

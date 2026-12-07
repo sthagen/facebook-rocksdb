@@ -8,9 +8,8 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #pragma once
-#include <stdint.h>
-
 #include <array>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <string>
@@ -49,6 +48,8 @@ class BlockBasedTableBuilder : public TableBuilder {
   // No copying allowed
   BlockBasedTableBuilder(const BlockBasedTableBuilder&) = delete;
   BlockBasedTableBuilder& operator=(const BlockBasedTableBuilder&) = delete;
+  BlockBasedTableBuilder(BlockBasedTableBuilder&&) = delete;
+  BlockBasedTableBuilder& operator=(BlockBasedTableBuilder&&) = delete;
 
   // REQUIRES: Either Finish() or Abandon() has been called.
   ~BlockBasedTableBuilder() override;
@@ -65,6 +66,13 @@ class BlockBasedTableBuilder : public TableBuilder {
   //           comparator.
   // REQUIRES: Finish(), Abandon() have not been called
   void Add(const Slice& key, const Slice& value) override;
+
+  // Keeps block-based builders behind the retry-capable TableBuilder contract
+  // even though the current format accepts every row. Future format-specific
+  // boundary policies can then ask callers to cut the file without changing
+  // compaction's Add() assumptions.
+  TableBuilderAddResult TryAdd(const Slice& key, const Slice& value,
+                               TableBuilderAddContext* context) override;
 
   // Return non-ok iff some error has been detected.
   Status status() const override;
@@ -216,6 +224,9 @@ class BlockBasedTableBuilder : public TableBuilder {
   struct Rep;
   class BlockBasedTablePropertiesCollectorFactory;
   class BlockBasedTablePropertiesCollector;
+  // Adapter that bridges built-in index writer callbacks to
+  // BlockBasedTableBuilder's private write helpers.
+  class IndexBlockWriterImpl;
   std::unique_ptr<Rep> rep_;
   struct WorkingAreaPair;
   struct ParallelCompressionRep;

@@ -18,10 +18,14 @@
 
 #pragma once
 
+#include <cassert>
 #include <string>
 
 #include "rocksdb/iterator_base.h"
 #include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 #include "rocksdb/wide_columns.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -32,6 +36,8 @@ class Iterator : public IteratorBase {
   // No copying allowed
   Iterator(const Iterator&) = delete;
   void operator=(const Iterator&) = delete;
+  Iterator(Iterator&&) = delete;
+  void operator=(Iterator&&) = delete;
 
   ~Iterator() override {}
 
@@ -106,6 +112,10 @@ class Iterator : public IteratorBase {
   // other target key, the iterator should disregard the scan_opts from that
   // point onwards and behave like a normal iterator. Its the user's
   // responsibility to again call Prepare().
+  //
+  // For an iterator from DB::NewIterator(), Prepare() discards any current
+  // position, and Valid() returns false until the iterator is positioned
+  // again, e.g. by Seek().
   //
   // If Prepare() is called, it overrides the iterate_upper_bound in
   // ReadOptions

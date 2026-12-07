@@ -67,6 +67,11 @@ uint64_t rocksdb_table_properties_udi_is_primary_index(
   return props->rep.udi_is_primary_index;
 }
 
+uint64_t rocksdb_table_properties_standard_index_is_stub(
+    const rocksdb_table_properties_t* props) {
+  return props->rep.standard_index_is_stub;
+}
+
 uint64_t rocksdb_table_properties_filter_size(
     const rocksdb_table_properties_t* props) {
   return props->rep.filter_size;
@@ -483,6 +488,16 @@ uint64_t rocksdb_compaction_file_info_file_number(
 uint64_t rocksdb_compaction_file_info_oldest_blob_file_number(
     const rocksdb_compaction_file_info_t* info) {
   return info->rep.oldest_blob_file_number;
+}
+
+uint64_t rocksdb_compaction_file_info_file_size(
+    const rocksdb_compaction_file_info_t* info) {
+  return info->rep.file_size;
+}
+
+uint32_t rocksdb_compaction_file_info_temperature(
+    const rocksdb_compaction_file_info_t* info) {
+  return static_cast<uint32_t>(info->rep.temperature);
 }
 
 /* BlobFileAdditionInfo */

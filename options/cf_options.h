@@ -206,7 +206,9 @@ struct MutableCFOptions {
         memtable_avg_op_scan_flush_trigger(
             options.memtable_avg_op_scan_flush_trigger),
         min_tombstones_for_range_conversion(
-            options.min_tombstones_for_range_conversion) {
+            options.min_tombstones_for_range_conversion),
+        range_tombstone_conversion_cache_invalidation_threshold(
+            options.range_tombstone_conversion_cache_invalidation_threshold) {
     RefreshDerivedOptions(options.num_levels, options.compaction_style);
   }
 
@@ -270,7 +272,8 @@ struct MutableCFOptions {
         uncache_aggressiveness(0),
         memtable_op_scan_flush_trigger(0),
         memtable_avg_op_scan_flush_trigger(0),
-        min_tombstones_for_range_conversion(0) {}
+        min_tombstones_for_range_conversion(0),
+        range_tombstone_conversion_cache_invalidation_threshold(0) {}
 
   explicit MutableCFOptions(const Options& options);
 
@@ -386,6 +389,7 @@ struct MutableCFOptions {
   uint32_t memtable_op_scan_flush_trigger;
   uint32_t memtable_avg_op_scan_flush_trigger;
   uint32_t min_tombstones_for_range_conversion;
+  uint32_t range_tombstone_conversion_cache_invalidation_threshold;
 
   // Derived options
   // Per-level target file size.
@@ -412,6 +416,15 @@ Status GetMutableOptionsFromStrings(
     const MutableCFOptions& base_options,
     const std::unordered_map<std::string, std::string>& options_map,
     Logger* info_log, MutableCFOptions* new_options);
+
+// Returns true if applying options_map to base_options changes no option.
+// Returns false if options_map does not parse, or if it names an option that
+// MutableCFOptions does not store by value, such as table_factory or one of
+// its fields. MutableCFOptions compares such objects by pointer, and setting
+// one of their fields can change the shared object in place.
+bool MutableCFOptionsUnchangedByMap(
+    const MutableCFOptions& base_options,
+    const std::unordered_map<std::string, std::string>& options_map);
 
 #ifndef NDEBUG
 std::vector<std::string> TEST_GetImmutableInMutableCFOptions();

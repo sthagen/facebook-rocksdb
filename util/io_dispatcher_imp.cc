@@ -15,8 +15,8 @@
 #include "util/io_dispatcher_imp.h"
 
 #include <algorithm>
-#include <deque>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -36,17 +36,10 @@
 #include "table/format.h"
 #include "test_util/sync_point.h"
 #include "util/aligned_buffer.h"
-#include "util/mutexlock.h"
+#include "util/io_prefetch_scheduler.h"
+#include "util/parallel_async_io_materializer.h"
 
 namespace ROCKSDB_NAMESPACE {
-
-// IODispatcherImplData is the base that provides ReleaseMemory interface
-// for ReadSets to call back when releasing blocks. Defined here so it's
-// visible to ReadSet methods.
-struct IODispatcherImplData {
-  virtual ~IODispatcherImplData() = default;
-  virtual void ReleaseMemory(size_t bytes) = 0;
-};
 
 #ifndef NDEBUG
 static bool BlockIndicesAreSortedByOffset(
@@ -65,20 +58,19 @@ static bool BlockIndicesAreSortedByOffset(
   }
   return true;
 }
-#endif  // NDEBUG
+#endif
 
 // Helper function to create and pin a block from a buffer
 // Used by both ReadSet::PollAndProcessAsyncIO and IODispatcherImpl::Impl
 static Status CreateAndPinBlockFromBuffer(
-    const std::shared_ptr<IOJob>& job, const BlockHandle& block,
-    uint64_t buffer_start_offset, const Slice& buffer_data,
-    const SharedCleanablePtr& read_buffer_cleanup,
+    const std::shared_ptr<IOJob>& job, const ReadOptions& read_options,
+    const BlockHandle& block, uint64_t buffer_start_offset,
+    const Slice& buffer_data, const SharedCleanablePtr& read_buffer_cleanup,
     bool read_buffer_requires_cleanup,
     CachableEntry<Block>& pinned_block_entry) {
   auto* rep = job->table->get_rep();
   const bool use_data_block_cache = ShouldUseDataBlockCacheForIterator(
-      rep->table_options, job->job_options.read_options,
-      rep->ioptions.allow_mmap_reads);
+      rep->table_options, read_options, rep->ioptions.allow_mmap_reads);
 
   // Get decompressor
   UnownedPtr<Decompressor> decompressor = rep->decompressor.get();
@@ -86,7 +78,7 @@ static Status CreateAndPinBlockFromBuffer(
 
   if (rep->uncompression_dict_reader) {
     Status s = rep->uncompression_dict_reader->GetOrReadUncompressionDictionary(
-        nullptr, job->job_options.read_options, nullptr, nullptr, &cached_dict);
+        nullptr, read_options, nullptr, nullptr, &cached_dict);
     if (!s.ok()) {
       return s;
     }
@@ -119,7 +111,7 @@ static Status CreateAndPinBlockFromBuffer(
   // repeated here. Without it bit rot reaches the caller as valid keys, and on
   // the cache branch below it also enters the shared block cache, where
   // readers that never used MultiScan pick it up on a hit and never re-verify.
-  if (job->job_options.read_options.verify_checksums) {
+  if (read_options.verify_checksums) {
     Status checksum_status = VerifyBlockChecksum(
         rep->footer, block_data, block.size(), rep->file->file_name(),
         block.offset(), BlockType::kData);
@@ -141,7 +133,7 @@ static Status CreateAndPinBlockFromBuffer(
 #endif
 
     return job->table->CreateAndPinBlockInCache<Block_kData>(
-        job->job_options.read_options, block, decompressor, &tmp_contents,
+        read_options, block, decompressor, &tmp_contents,
         &pinned_block_entry.As<Block_kData>());
   }
 
@@ -149,7 +141,7 @@ static Status CreateAndPinBlockFromBuffer(
   const CompressionType compression_type =
       BlockBasedTable::GetBlockCompressionType(block_data, block.size());
   ReadScopedBlockBufferProviderRef block_buffer_provider =
-      GetReadScopedBlockBufferProvider(job->job_options.read_options,
+      GetReadScopedBlockBufferProvider(read_options,
                                        rep->ioptions.allow_mmap_reads);
   Status s;
   if (compression_type == kNoCompression) {
@@ -243,8 +235,8 @@ struct AsyncIOState {
 
   AsyncIOState(const AsyncIOState&) = delete;
   AsyncIOState& operator=(const AsyncIOState&) = delete;
-  AsyncIOState(AsyncIOState&&) = default;
-  AsyncIOState& operator=(AsyncIOState&&) = default;
+  AsyncIOState(AsyncIOState&&) = delete;
+  AsyncIOState& operator=(AsyncIOState&&) = delete;
 
   ReadScopedBlockBufferProvider::Lease read_scoped_buf_lease;
   std::unique_ptr<char[]> buf;
@@ -252,6 +244,9 @@ struct AsyncIOState {
   AlignedBuffer direct_io_buffer;
   void* io_handle = nullptr;
   IOHandleDeleter del_fn;
+  // Per-request heap copy retained through completion and handle cleanup. Cost
+  // payloads stay local to this read; copies share the application source byte.
+  std::shared_ptr<IODebugContext> debug_context;
   uint64_t offset;
   // Captures ReadScopedIOConfig::read_buffer_requires_cleanup until async I/O
   // completion processing can attach the read buffer cleanup to BlockContents.
@@ -262,11 +257,50 @@ struct AsyncIOState {
   SystemClock* clock = nullptr;
   Statistics* statistics = nullptr;
   uint64_t submit_time_us = 0;
+  std::atomic<bool> completed{false};
 };
+
+// Materializes the blocks of one completed async read across the READ pool.
+// Each range writes only its own pinned_blocks entries.
+static void MaterializeAsyncIOBlocksInParallel(
+    const std::shared_ptr<IOJob>& job, const ReadOptions& read_options,
+    const AsyncIOState& async_state, const Slice& buffer_data,
+    const SharedCleanablePtr& read_buffer_cleanup,
+    std::vector<CachableEntry<Block>>& pinned_blocks,
+    std::vector<size_t>* failed_block_indices) {
+  const size_t num_blocks = async_state.block_indices.size();
+  std::vector<uint8_t> failed(num_blocks, 0);
+  ParallelAsyncIOMaterializer::Materialize(
+      job->table->get_rep()->ioptions.env, num_blocks,
+      [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) {
+          TEST_SYNC_POINT_CALLBACK(
+              "ParallelAsyncIOMaterializer::MaterializeBlock", &i);
+          const size_t idx = async_state.block_indices[i];
+          Status s = CreateAndPinBlockFromBuffer(
+              job, read_options, async_state.blocks[i], async_state.offset,
+              buffer_data, read_buffer_cleanup,
+              async_state.read_buffer_requires_cleanup, pinned_blocks[idx]);
+          if (!s.ok()) {
+            pinned_blocks[idx].Reset();
+            failed[i] = 1;
+          }
+        }
+      });
+  for (size_t i = 0; i < num_blocks; ++i) {
+    if (failed[i]) {
+      failed_block_indices->push_back(async_state.block_indices[i]);
+    }
+  }
+}
 
 static uint64_t GetIODispatcherNowMicros(SystemClock* clock) {
   return clock != nullptr ? clock->NowMicros() : 0;
 }
+
+// Poll reaps POSIX CQEs even when they are ready, so ignore short reap
+// overhead rather than treating every POSIX completion as a foreground stall.
+constexpr uint64_t kRollingPrefetchPollStallNanos = 50 * 1000;
 
 static void RecordIODispatcherTime(Statistics* statistics,
                                    uint32_t histogram_type,
@@ -337,6 +371,12 @@ Status ReadSet::ReadIndex(size_t block_index, CachableEntry<Block>* out) {
     return Status::InvalidArgument("Block index out of range");
   }
 
+  if (prefetch_scheduler_) {
+    Status scheduling_status =
+        prefetch_scheduler_->OnBlockRequired(block_index);
+    scheduling_status.PermitUncheckedError();
+  }
+
   // Case 1: Block is already available (from cache or sync read during
   // SubmitJob)
   if (pinned_blocks_[block_index].GetValue()) {
@@ -345,6 +385,9 @@ Status ReadSet::ReadIndex(size_t block_index, CachableEntry<Block>* out) {
     // out, ReleaseBlock() and the destructor check pinned_blocks_.GetValue()
     // which will be null, so they won't release memory again.
     ReleasePrefetchMemory(block_index);
+    if (prefetch_scheduler_) {
+      prefetch_scheduler_->OnBlockHandedOff(block_index);
+    }
     // Note: Statistics for this block were already counted during SubmitJob
     // (either as cache hit or sync read)
     return Status::OK();
@@ -354,12 +397,18 @@ Status ReadSet::ReadIndex(size_t block_index, CachableEntry<Block>* out) {
   if (job_->job_options.read_options.async_io) {
     auto it = async_io_map_.find(block_index);
     if (it != async_io_map_.end()) {
+      auto async_state = it->second;
       // Get the number of blocks in this coalesced async request BEFORE polling
       // (since PollAndProcessAsyncIO will remove entries from the map)
-      size_t num_blocks_in_request = it->second->block_indices.size();
-
-      if (Status s = PollAndProcessAsyncIO(it->second); !s.ok()) {
+      size_t num_blocks_in_request = async_state->block_indices.size();
+      bool poll_stalled = false;
+      if (Status s =
+              PollAndProcessAsyncIO(std::move(async_state), &poll_stalled);
+          !s.ok()) {
         return s;
+      }
+      if (poll_stalled && prefetch_scheduler_) {
+        prefetch_scheduler_->OnForegroundStall(block_index);
       }
       // Count all blocks that were read in this async request
       num_async_reads_ += num_blocks_in_request;
@@ -369,6 +418,9 @@ Status ReadSet::ReadIndex(size_t block_index, CachableEntry<Block>* out) {
         *out = std::move(pinned_blocks_[block_index]);
         // Release memory accounting (same as case 1 above)
         ReleasePrefetchMemory(block_index);
+        if (prefetch_scheduler_) {
+          prefetch_scheduler_->OnBlockHandedOff(block_index);
+        }
         return Status::OK();
       }
       // A block-construction error is a prefetch miss. Fall through to the
@@ -381,7 +433,9 @@ Status ReadSet::ReadIndex(size_t block_index, CachableEntry<Block>* out) {
   // never charged, while a failed prefetch releases its charge before reaching
   // this fallback. A nonzero block_sizes_ entry alone does not mean memory is
   // currently reserved.
-  RemoveFromPending(block_index);
+  if (prefetch_scheduler_) {
+    prefetch_scheduler_->OnBlockDiscarded(block_index);
+  }
 
   Status s = SyncRead(block_index);
   if (s.ok()) {
@@ -430,8 +484,9 @@ void ReadSet::ReleaseBlock(size_t block_index) {
     return;
   }
 
-  // Remove from pending if applicable
-  RemoveFromPending(block_index);
+  if (prefetch_scheduler_) {
+    prefetch_scheduler_->OnBlockDiscarded(block_index);
+  }
 
   // Release memory for a materialized prefetched block before unpinning. Queued
   // blocks have not acquired memory yet, and pending async blocks release their
@@ -446,13 +501,12 @@ void ReadSet::ReleaseBlock(size_t block_index) {
 }
 
 void ReadSet::ReleasePrefetchMemory(size_t block_index) {
-  if (block_index >= block_sizes_.size() || block_sizes_[block_index] == 0) {
+  if (!prefetch_scheduler_ || block_index >= block_sizes_.size() ||
+      block_sizes_[block_index] == 0) {
     return;
   }
 
-  if (auto dispatcher_data = dispatcher_data_.lock()) {
-    dispatcher_data->ReleaseMemory(block_sizes_[block_index]);
-  }
+  prefetch_scheduler_->ReleaseMemory(block_sizes_[block_index]);
   block_sizes_[block_index] = 0;
 }
 
@@ -508,18 +562,31 @@ bool ReadSet::IsBlockAvailable(size_t block_index) const {
 }
 
 // Poll and process async IO for a specific block
-Status ReadSet::PollAndProcessAsyncIO(
-    std::shared_ptr<AsyncIOState> async_state) {
+Status ReadSet::PollAndProcessAsyncIO(std::shared_ptr<AsyncIOState> async_state,
+                                      bool* poll_stalled) {
+  const ReadOptions read_options = GetReadOptions();
   auto* rep = job_->table->get_rep();
 
   // Poll for IO completion using FileSystem Poll API
   std::vector<void*> io_handles = {async_state->io_handle};
+  const bool completed_before_poll =
+      async_state->completed.load(std::memory_order_acquire);
+  const uint64_t poll_start_time_ns =
+      async_state->clock != nullptr ? async_state->clock->NowNanos() : 0;
   const uint64_t poll_start_time_us =
       GetIODispatcherNowMicros(async_state->clock);
   RecordIODispatcherTime(async_state->statistics,
                          IO_DISPATCHER_ASYNC_READ_PREFETCH_LEAD_MICROS,
                          async_state->submit_time_us, poll_start_time_us);
   IOStatus io_s = rep->ioptions.env->GetFileSystem()->Poll(io_handles, 1);
+  const uint64_t poll_end_time_ns =
+      async_state->clock != nullptr ? async_state->clock->NowNanos() : 0;
+  if (poll_stalled != nullptr) {
+    *poll_stalled =
+        !completed_before_poll && poll_start_time_ns != 0 &&
+        poll_end_time_ns >= poll_start_time_ns &&
+        poll_end_time_ns - poll_start_time_ns >= kRollingPrefetchPollStallNanos;
+  }
   RecordIODispatcherTime(
       async_state->statistics, IO_DISPATCHER_ASYNC_READ_POLL_WAIT_MICROS,
       poll_start_time_us, GetIODispatcherNowMicros(async_state->clock));
@@ -544,17 +611,25 @@ Status ReadSet::PollAndProcessAsyncIO(
   // local to that block: siblings can still be served, while the failed block
   // is retried through ReadIndex's ordinary read path.
   std::vector<size_t> failed_block_indices;
-  for (size_t i = 0; i < async_state->block_indices.size(); ++i) {
-    const size_t idx = async_state->block_indices[i];
-    const auto& block_handle = async_state->blocks[i];
+  if (job_->job_options.use_parallel_async_io_block_decompression &&
+      async_state->block_indices.size() > 1 &&
+      ParallelAsyncIOMaterializer::CanParallelize(rep->ioptions.env)) {
+    MaterializeAsyncIOBlocksInParallel(job_, read_options, *async_state,
+                                       buffer_data, read_buffer_cleanup,
+                                       pinned_blocks_, &failed_block_indices);
+  } else {
+    for (size_t i = 0; i < async_state->block_indices.size(); ++i) {
+      const size_t idx = async_state->block_indices[i];
+      const auto& block_handle = async_state->blocks[i];
 
-    Status s = CreateAndPinBlockFromBuffer(
-        job_, block_handle, async_state->offset, buffer_data,
-        read_buffer_cleanup, async_state->read_buffer_requires_cleanup,
-        pinned_blocks_[idx]);
-    if (!s.ok()) {
-      pinned_blocks_[idx].Reset();
-      failed_block_indices.push_back(idx);
+      Status s = CreateAndPinBlockFromBuffer(
+          job_, read_options, block_handle, async_state->offset, buffer_data,
+          read_buffer_cleanup, async_state->read_buffer_requires_cleanup,
+          pinned_blocks_[idx]);
+      if (!s.ok()) {
+        pinned_blocks_[idx].Reset();
+        failed_block_indices.push_back(idx);
+      }
     }
   }
 
@@ -573,23 +648,31 @@ Status ReadSet::PollAndProcessAsyncIO(
   return Status::OK();
 }
 
+ReadOptions ReadSet::GetReadOptions() const {
+  ReadOptions options = job_->job_options.read_options;
+  options.io_debug_context = read_source_debug_context_.get();
+  if (read_source_debug_context_) {
+    options.request_id = read_source_debug_context_->request_id;
+  }
+  return options;
+}
+
 // Perform synchronous read for a specific block
 // This performs a direct synchronous read from disk when the block is not in
 // cache
 Status ReadSet::SyncRead(size_t block_index) {
+  const ReadOptions read_options = GetReadOptions();
   const auto& block_handle = job_->block_handles[block_index];
   auto* rep = job_->table->get_rep();
   const bool use_data_block_cache = ShouldUseDataBlockCacheForIterator(
-      rep->table_options, job_->job_options.read_options,
-      rep->ioptions.allow_mmap_reads);
+      rep->table_options, read_options, rep->ioptions.allow_mmap_reads);
 
   // Get dictionary-aware decompressor if available
   UnownedPtr<Decompressor> decompressor = rep->decompressor.get();
   CachableEntry<DecompressorDict> cached_dict;
   if (rep->uncompression_dict_reader) {
     Status s = rep->uncompression_dict_reader->GetOrReadUncompressionDictionary(
-        nullptr, job_->job_options.read_options, nullptr, nullptr,
-        &cached_dict);
+        nullptr, read_options, nullptr, nullptr, &cached_dict);
     if (!s.ok()) {
       return s;
     }
@@ -599,55 +682,14 @@ Status ReadSet::SyncRead(size_t block_index) {
   }
 
   return job_->table->RetrieveBlock<Block_kData>(
-      /*prefetch_buffer=*/nullptr, job_->job_options.read_options, block_handle,
-      decompressor, &pinned_blocks_[block_index].As<Block_kData>(),
+      /*prefetch_buffer=*/nullptr, read_options, block_handle, decompressor,
+      &pinned_blocks_[block_index].As<Block_kData>(),
       /*get_context=*/nullptr, /*lookup_context=*/nullptr,
       /*for_compaction=*/false, use_data_block_cache,
       /*async_read=*/false, use_data_block_cache);
 }
 
-// A pre-coalesced group of blocks for prefetching
-struct CoalescedPrefetchGroup {
-  std::vector<size_t> block_indices;  // Blocks in this group (sorted by offset)
-  size_t total_bytes = 0;             // Total bytes for this IO
-};
-
-// State for a pending memory request waiting to be granted
-// Groups are pre-coalesced at queue time for efficient dispatch
-struct PendingPrefetchRequest {
-  std::weak_ptr<ReadSet> read_set;
-  std::shared_ptr<IOJob> job;
-
-  // Pre-coalesced groups ready for dispatch (ordered by first block index)
-  std::deque<CoalescedPrefetchGroup> coalesced_groups;
-
-  // Individual block indices still pending (for RemoveFromPending lookup)
-  std::unordered_set<size_t> block_indices_to_prefetch;
-
-  std::atomic<size_t> pending_bytes_{0};  // Track remaining bytes
-  mutable port::Mutex groups_mutex_;  // Protects groups and set modifications
-};
-
-// Remove a block from pending prefetch (called when block is read or released)
-void ReadSet::RemoveFromPending(size_t block_index) {
-  if (!pending_prefetch_flags_ || block_index >= pending_prefetch_flags_size_) {
-    return;
-  }
-
-  // Atomic exchange - returns true only if it was previously true
-  if (!pending_prefetch_flags_[block_index].exchange(false)) {
-    return;  // Already removed or never pending
-  }
-
-  if (pending_request_) {
-    MutexLock lock(&pending_request_->groups_mutex_);
-    pending_request_->block_indices_to_prefetch.erase(block_index);
-    pending_request_->pending_bytes_ -= block_sizes_[block_index];
-  }
-}
-
-// IODispatcherImpl::Impl inherits from IODispatcherImplData
-struct IODispatcherImpl::Impl : public IODispatcherImplData,
+struct IODispatcherImpl::Impl : public PrefetchDispatchTarget,
                                 public std::enable_shared_from_this<Impl> {
   explicit Impl(const IODispatcherOptions& options);
   ~Impl() override;
@@ -660,18 +702,6 @@ struct IODispatcherImpl::Impl : public IODispatcherImplData,
 
   Status SubmitJob(const std::shared_ptr<IOJob>& job,
                    std::shared_ptr<ReadSet>* read_set);
-
-  // Memory management methods - non-blocking
-  bool TryAcquireMemory(size_t bytes);
-  void ReleaseMemory(size_t bytes) override;
-
-  // Memory limiting state
-  size_t max_prefetch_memory_bytes_ = 0;
-  std::atomic<size_t> memory_used_{0};  // Atomic for lock-free accounting
-  std::atomic<bool> has_pending_requests_{false};  // Fast-path check
-  port::Mutex memory_mutex_;  // Only for pending_prefetch_queue_ access
-  std::deque<std::shared_ptr<PendingPrefetchRequest>> pending_prefetch_queue_;
-  Statistics* statistics_ = nullptr;
 
  private:
   void ReleaseFailedSyncPrefetchMemory(
@@ -702,192 +732,33 @@ struct IODispatcherImpl::Impl : public IODispatcherImplData,
       std::vector<FSReadRequest>& read_reqs,
       const std::vector<std::vector<size_t>>& coalesced_block_indices);
 
-  // Try to dispatch pending prefetch requests when memory becomes available
-  void TryDispatchPendingPrefetches();
+  // Materializes the block selection made by a scheduling policy.
+  Status DispatchPrefetch(const std::shared_ptr<ReadSet>& read_set,
+                          const std::shared_ptr<IOJob>& job,
+                          const std::vector<size_t>& block_indices,
+                          bool require_async_io) override;
 
-  // Dispatch prefetch for a specific ReadSet (called when memory is available)
-  void DispatchPrefetch(const std::shared_ptr<ReadSet>& read_set,
-                        const std::shared_ptr<IOJob>& job,
-                        const std::vector<size_t>& block_indices);
-
-  // Pre-coalesce blocks into groups, respecting max_group_bytes size limit.
-  // block_indices must be sorted by block offset.
-  // Returns groups ordered by block offset.
-  std::vector<CoalescedPrefetchGroup> PreCoalesceBlocks(
-      const std::shared_ptr<IOJob>& job, const std::shared_ptr<ReadSet>& rs,
-      const std::vector<size_t>& block_indices, size_t max_group_bytes);
+  std::shared_ptr<PrefetchSchedulerFactory> scheduler_factory_;
 };
 
 IODispatcherImpl::Impl::Impl(const IODispatcherOptions& options)
-    : max_prefetch_memory_bytes_(options.max_prefetch_memory_bytes),
-      statistics_(options.statistics) {}
+    : scheduler_factory_(NewPrefetchSchedulerFactory(options)) {}
 
 IODispatcherImpl::Impl::~Impl() {}
-
-bool IODispatcherImpl::Impl::TryAcquireMemory(size_t bytes) {
-  if (max_prefetch_memory_bytes_ == 0) {
-    return true;  // No limit configured
-  }
-
-  // Lock-free memory acquisition using compare-exchange
-  size_t current = memory_used_.load(std::memory_order_relaxed);
-  while (true) {
-    if (current + bytes > max_prefetch_memory_bytes_) {
-      // Not enough memory - caller should queue for later
-      RecordTick(statistics_, PREFETCH_MEMORY_REQUESTS_BLOCKED);
-      return false;
-    }
-    if (memory_used_.compare_exchange_weak(current, current + bytes,
-                                           std::memory_order_release,
-                                           std::memory_order_relaxed)) {
-      RecordTick(statistics_, PREFETCH_MEMORY_BYTES_GRANTED, bytes);
-      return true;
-    }
-    // current is updated by compare_exchange_weak on failure, retry
-  }
-}
-
-void IODispatcherImpl::Impl::ReleaseMemory(size_t bytes) {
-  if (max_prefetch_memory_bytes_ == 0) {
-    return;  // No limit configured
-  }
-
-  // Lock-free memory release using atomic fetch_sub
-  size_t old_val = memory_used_.fetch_sub(bytes, std::memory_order_release);
-  assert(old_val >= bytes);
-  (void)old_val;  // Suppress unused warning in release builds
-  RecordTick(statistics_, PREFETCH_MEMORY_BYTES_RELEASED, bytes);
-
-  // Fast-path: skip dispatch attempt if no pending requests
-  // This avoids mutex contention in the common single-threaded iterator case
-  if (!has_pending_requests_.load(std::memory_order_acquire)) {
-    return;
-  }
-
-  // Try to dispatch pending prefetches now that memory is available
-  TryDispatchPendingPrefetches();
-}
 
 void IODispatcherImpl::Impl::ReleaseFailedSyncPrefetchMemory(
     const std::shared_ptr<ReadSet>& read_set,
     const std::vector<size_t>& block_indices) {
-  size_t bytes_to_release = 0;
-  for (const size_t idx : block_indices) {
-    if (read_set->pinned_blocks_[idx].GetValue() == nullptr &&
-        read_set->block_sizes_[idx] != 0) {
-      bytes_to_release += read_set->block_sizes_[idx];
-      read_set->block_sizes_[idx] = 0;
-    }
-  }
-  if (bytes_to_release != 0) {
-    ReleaseMemory(bytes_to_release);
-  }
-}
-
-void IODispatcherImpl::Impl::TryDispatchPendingPrefetches() {
-  // Process pending prefetch requests - dispatch entire coalesced groups
-  while (true) {
-    std::shared_ptr<PendingPrefetchRequest> pending;
-
-    {
-      MutexLock lock(&memory_mutex_);
-      if (pending_prefetch_queue_.empty()) {
-        has_pending_requests_.store(false, std::memory_order_release);
-        return;
-      }
-
-      // Get the next pending request
-      pending = std::move(pending_prefetch_queue_.front());
-      pending_prefetch_queue_.pop_front();
-    }
-
-    // Check if the ReadSet is still alive
-    auto read_set = pending->read_set.lock();
-    if (!read_set) {
-      continue;  // ReadSet was destroyed, skip this request
-    }
-
-    // Try to acquire memory for coalesced groups (entire groups at a time)
-    std::vector<size_t> blocks_to_dispatch;
-    bool has_remaining_groups = false;
-
-    {
-      MutexLock lock(&pending->groups_mutex_);
-
-      while (!pending->coalesced_groups.empty()) {
-        auto& group = pending->coalesced_groups.front();
-
-        // Filter out blocks that were already read (not in pending set anymore)
-        std::vector<size_t> remaining_blocks;
-        size_t remaining_bytes = 0;
-        for (size_t idx : group.block_indices) {
-          if (pending->block_indices_to_prefetch.count(idx) > 0) {
-            remaining_blocks.push_back(idx);
-            remaining_bytes += read_set->block_sizes_[idx];
-          }
-        }
-
-        // Skip empty groups (all blocks were already read)
-        if (remaining_blocks.empty()) {
-          pending->coalesced_groups.pop_front();
-          continue;
-        }
-
-        // Try to acquire memory for remaining blocks only
-        if (TryAcquireMemory(remaining_bytes)) {
-          // Add all remaining blocks from this group to dispatch
-          for (size_t idx : remaining_blocks) {
-            blocks_to_dispatch.push_back(idx);
-            pending->block_indices_to_prefetch.erase(idx);
-          }
-          pending->pending_bytes_ -= remaining_bytes;
-          pending->coalesced_groups.pop_front();
-        } else {
-          // Not enough memory for this group - update with remaining blocks
-          group.block_indices = std::move(remaining_blocks);
-          group.total_bytes = remaining_bytes;
-          has_remaining_groups = true;
-          break;
-        }
-      }
-    }
-
-    // Save job before potential move of pending
-    auto job = pending->job;
-
-    // Requeue if groups remain
-    if (has_remaining_groups) {
-      MutexLock lock(&memory_mutex_);
-      pending_prefetch_queue_.push_front(std::move(pending));
-    } else {
-      // All groups dispatched, clear pending state
-      read_set->pending_request_.reset();
-    }
-
-    // Clear pending flags for dispatched blocks
-    if (read_set->pending_prefetch_flags_) {
-      for (size_t idx : blocks_to_dispatch) {
-        if (idx < read_set->pending_prefetch_flags_size_) {
-          read_set->pending_prefetch_flags_[idx].store(false);
-        }
-      }
-    }
-
-    // Dispatch acquired blocks
-    if (!blocks_to_dispatch.empty()) {
-      DispatchPrefetch(read_set, job, blocks_to_dispatch);
-    }
-
-    // If we dispatched nothing, stop (no memory available for any group)
-    if (blocks_to_dispatch.empty()) {
-      return;
+  for (const size_t block_index : block_indices) {
+    if (read_set->pinned_blocks_[block_index].GetValue() == nullptr) {
+      read_set->ReleasePrefetchMemory(block_index);
     }
   }
 }
 
-void IODispatcherImpl::Impl::DispatchPrefetch(
+Status IODispatcherImpl::Impl::DispatchPrefetch(
     const std::shared_ptr<ReadSet>& read_set, const std::shared_ptr<IOJob>& job,
-    const std::vector<size_t>& block_indices) {
+    const std::vector<size_t>& block_indices, bool require_async_io) {
   // Sync point for testing partial prefetch - passes number of blocks being
   // dispatched
   TEST_SYNC_POINT_CALLBACK("IODispatcherImpl::DispatchPrefetch:BlockCount",
@@ -935,8 +806,16 @@ void IODispatcherImpl::Impl::DispatchPrefetch(
       s.PermitUncheckedError();
       read_set->num_sync_reads_ += fallback_indices.size();
     }
-    // Async errors are also ignored - user will get the error when reading
-    async_status.PermitUncheckedError();
+    if (!async_status.ok()) {
+      if (require_async_io) {
+        return async_status;
+      }
+      // Async errors are also ignored - user will get the error when reading
+      async_status.PermitUncheckedError();
+    }
+    if (require_async_io && !fallback_indices.empty()) {
+      return Status::NotSupported("rolling prefetch requires async I/O");
+    }
   } else {
     // Prefetch errors are ignored - user will get the error when reading
     Status s = ExecuteSyncIO(job, read_set, read_reqs, coalesced_block_indices);
@@ -946,6 +825,7 @@ void IODispatcherImpl::Impl::DispatchPrefetch(
     s.PermitUncheckedError();
     read_set->num_sync_reads_ += block_indices.size();
   }
+  return Status::OK();
 }
 
 Status IODispatcherImpl::Impl::SubmitJob(const std::shared_ptr<IOJob>& job,
@@ -968,7 +848,12 @@ Status IODispatcherImpl::Impl::SubmitJob(const std::shared_ptr<IOJob>& job,
   for (size_t i = 0; i < job->block_handles.size(); ++i) {
     rs->sorted_block_indices_[i] = i;
   }
-  if (!job->job_options.block_handles_are_sorted) {
+  const bool block_handles_are_sorted =
+      job->job_options.block_handles_are_sorted;
+  assert(!block_handles_are_sorted ||
+         BlockIndicesAreSortedByOffset(job->block_handles,
+                                       rs->sorted_block_indices_));
+  if (!block_handles_are_sorted) {
     TEST_SYNC_POINT("IODispatcherImpl::SubmitJob:SortBlockHandles");
     std::sort(rs->sorted_block_indices_.begin(),
               rs->sorted_block_indices_.end(), [&job](size_t a, size_t b) {
@@ -1008,17 +893,28 @@ Status IODispatcherImpl::Impl::SubmitJob(const std::shared_ptr<IOJob>& job,
     }
   }
 
-  // Step 2: Prepare IO requests for blocks not in cache
-  if (block_indices_to_read.empty()) {
-    // All blocks found in cache - count them as cache hits
-    rs->num_cache_hits_ = job->block_handles.size();
-    *read_set = std::move(rs);
-    return Status::OK();
-  }
-
   // Count cache hits (blocks that were found in cache during lookup above)
   rs->num_cache_hits_ =
       job->block_handles.size() - block_indices_to_read.size();
+
+  const ReadOptions& read_options = job->job_options.read_options;
+  if (read_options.io_debug_context != nullptr &&
+      read_options.io_debug_context->read_source_state != nullptr) {
+    IODebugContext diagnostics;
+    diagnostics.read_source_state =
+        read_options.io_debug_context->read_source_state;
+    if (read_options.request_id != nullptr) {
+      diagnostics.SetRequestId(read_options.request_id);
+    }
+    // The copy constructor owns request_id's string, unlike SetRequestId.
+    rs->read_source_debug_context_ =
+        std::make_shared<IODebugContext>(diagnostics);
+  }
+
+  if (block_indices_to_read.empty()) {
+    *read_set = std::move(rs);
+    return Status::OK();
+  }
 
   // Calculate block sizes for uncached blocks
   for (const auto& idx : block_indices_to_read) {
@@ -1027,68 +923,10 @@ Status IODispatcherImpl::Impl::SubmitJob(const std::shared_ptr<IOJob>& job,
     rs->block_sizes_[idx] = block_size;
   }
 
-  // Store dispatcher reference for release callbacks
-  rs->dispatcher_data_ = shared_from_this();
-
-  // Pre-coalesce blocks into groups, respecting memory budget per group
-  // This ensures we dispatch meaningful IO sizes, not tiny single-block IOs
-  // Both memory-limited and non-memory-limited paths use the same coalescing
-  auto coalesced_groups = PreCoalesceBlocks(job, rs, block_indices_to_read,
-                                            max_prefetch_memory_bytes_);
-
-  std::vector<size_t> blocks_to_dispatch;
-  std::deque<CoalescedPrefetchGroup> groups_to_queue;
-
-  // Try to acquire memory for entire coalesced groups
-  for (auto& group : coalesced_groups) {
-    if (TryAcquireMemory(group.total_bytes)) {
-      // Add all blocks from this group to dispatch
-      for (size_t idx : group.block_indices) {
-        blocks_to_dispatch.push_back(idx);
-      }
-    } else {
-      // Queue this group for later
-      groups_to_queue.push_back(std::move(group));
-    }
-  }
-
-  // Dispatch acquired blocks immediately
-  if (!blocks_to_dispatch.empty()) {
-    DispatchPrefetch(rs, job, blocks_to_dispatch);
-  }
-
-  // Queue remaining groups for later (only applies when memory limiting)
-  if (!groups_to_queue.empty()) {
-    auto pending = std::make_shared<PendingPrefetchRequest>();
-    pending->read_set = rs;
-    pending->job = job;
-
-    size_t pending_bytes = 0;
-    for (const auto& group : groups_to_queue) {
-      for (size_t idx : group.block_indices) {
-        pending->block_indices_to_prefetch.insert(idx);
-      }
-      pending_bytes += group.total_bytes;
-    }
-    pending->coalesced_groups = std::move(groups_to_queue);
-    pending->pending_bytes_ = pending_bytes;
-
-    // Set up pending flags for queued blocks only
-    size_t num_blocks = job->block_handles.size();
-    rs->pending_prefetch_flags_ =
-        std::make_unique<std::atomic<bool>[]>(num_blocks);
-    rs->pending_prefetch_flags_size_ = num_blocks;
-    for (size_t idx : pending->block_indices_to_prefetch) {
-      rs->pending_prefetch_flags_[idx].store(true);
-    }
-    rs->pending_request_ = pending;
-
-    {
-      MutexLock lock(&memory_mutex_);
-      pending_prefetch_queue_.push_back(std::move(pending));
-      has_pending_requests_.store(true, std::memory_order_release);
-    }
-  }
+  rs->prefetch_scheduler_ = scheduler_factory_->Create(
+      shared_from_this(), rs, job, block_handles_are_sorted);
+  Status status = rs->prefetch_scheduler_->Start(block_indices_to_read);
+  status.PermitUncheckedError();
 
   *read_set = std::move(rs);
   return Status::OK();
@@ -1163,62 +1001,6 @@ void IODispatcherImpl::Impl::PrepareIORequests(
   }
 }
 
-std::vector<CoalescedPrefetchGroup> IODispatcherImpl::Impl::PreCoalesceBlocks(
-    const std::shared_ptr<IOJob>& job, const std::shared_ptr<ReadSet>& rs,
-    const std::vector<size_t>& block_indices, size_t max_group_bytes) {
-  std::vector<CoalescedPrefetchGroup> groups;
-
-  if (block_indices.empty()) {
-    return groups;
-  }
-
-  const auto& block_handles = job->block_handles;
-  const uint64_t coalesce_threshold = job->job_options.io_coalesce_threshold;
-
-  assert(BlockIndicesAreSortedByOffset(block_handles, block_indices));
-
-  // Build coalesced groups respecting max_group_bytes
-  groups.emplace_back();
-
-  for (size_t idx : block_indices) {
-    size_t block_size = rs->block_sizes_[idx];
-
-    // Skip blocks that are individually larger than the memory budget
-    // These will be read synchronously when needed (via ReadIndex fallback)
-    if (max_group_bytes > 0 && block_size > max_group_bytes) {
-      continue;
-    }
-
-    // Check if we need to start a new group
-    bool start_new_group = false;
-
-    if (!groups.back().block_indices.empty()) {
-      // Check gap with previous block
-      size_t last_idx = groups.back().block_indices.back();
-      const auto& last_handle = block_handles[last_idx];
-      uint64_t last_end = last_handle.offset() +
-                          BlockBasedTable::BlockSizeWithTrailer(last_handle);
-      uint64_t current_start = block_handles[idx].offset();
-
-      if (current_start > last_end + coalesce_threshold) {
-        start_new_group = true;  // Gap too large
-      } else if (max_group_bytes > 0 &&
-                 groups.back().total_bytes + block_size > max_group_bytes) {
-        start_new_group = true;  // Would exceed size limit
-      }
-    }
-
-    if (start_new_group) {
-      groups.emplace_back();
-    }
-
-    groups.back().block_indices.push_back(idx);
-    groups.back().total_bytes += block_size;
-  }
-
-  return groups;
-}
-
 std::vector<size_t> IODispatcherImpl::Impl::ExecuteAsyncIO(
     const std::shared_ptr<IOJob>& job, const std::shared_ptr<ReadSet>& read_set,
     std::vector<FSReadRequest>& read_reqs,
@@ -1230,8 +1012,14 @@ std::vector<size_t> IODispatcherImpl::Impl::ExecuteAsyncIO(
   // Get file and IO options
   auto* rep = job->table->get_rep();
   IOOptions io_opts;
+  std::optional<IODebugContext> dbg;
+  const ReadOptions read_options = read_set->GetReadOptions();
+  if (read_options.io_debug_context != nullptr &&
+      read_options.io_debug_context->read_source_state != nullptr) {
+    dbg.emplace();
+  }
   Status s =
-      rep->file->PrepareIOOptions(job->job_options.read_options, io_opts);
+      rep->file->PrepareIOOptions(read_options, io_opts, dbg ? &*dbg : nullptr);
   if (!s.ok()) {
     *out_status = s;
     return fallback_block_indices;
@@ -1245,6 +1033,10 @@ std::vector<size_t> IODispatcherImpl::Impl::ExecuteAsyncIO(
   // Submit async read requests and store them in the ReadSet
   for (size_t i = 0; i < read_reqs.size(); ++i) {
     auto async_state = std::make_shared<AsyncIOState>();
+    if (dbg) {
+      // Each read needs its own filesystem diagnostics and IO handle lifetime.
+      async_state->debug_context = std::make_shared<IODebugContext>(*dbg);
+    }
 
     async_state->offset = read_reqs[i].offset;
     async_state->read_buffer_requires_cleanup =
@@ -1303,6 +1095,7 @@ std::vector<size_t> IODispatcherImpl::Impl::ExecuteAsyncIO(
       auto* state = static_cast<AsyncIOState*>(cb_arg);
       state->read_req.result = req.result;
       state->read_req.status = req.status;
+      state->completed.store(true, std::memory_order_release);
       RecordIODispatcherTime(
           state->statistics,
           IO_DISPATCHER_ASYNC_READ_OBSERVED_COMPLETION_MICROS,
@@ -1315,7 +1108,7 @@ std::vector<size_t> IODispatcherImpl::Impl::ExecuteAsyncIO(
         read_scoped_io.use_read_scoped_direct_io
             ? nullptr
             : (direct_io ? &async_state->aligned_buf : nullptr),
-        /*dbg=*/nullptr, direct_io_context_arg);
+        async_state->debug_context.get(), direct_io_context_arg);
 
     if (s.IsNotSupported()) {
       // Async IO may be compiled in but unavailable at runtime. Fall back to
@@ -1368,8 +1161,14 @@ Status IODispatcherImpl::Impl::ExecuteSyncIO(
   // Get file and IO options
   auto* rep = job->table->get_rep();
   IOOptions io_opts;
-  if (Status s =
-          rep->file->PrepareIOOptions(job->job_options.read_options, io_opts);
+  std::optional<IODebugContext> dbg;
+  const ReadOptions read_options = read_set->GetReadOptions();
+  if (read_options.io_debug_context != nullptr &&
+      read_options.io_debug_context->read_source_state != nullptr) {
+    dbg.emplace();
+  }
+  if (Status s = rep->file->PrepareIOOptions(read_options, io_opts,
+                                             dbg ? &*dbg : nullptr);
       !s.ok()) {
 #ifdef ROCKSDB_ASSERT_STATUS_CHECKED
     permit_unchecked_read_req_statuses();
@@ -1440,7 +1239,7 @@ Status IODispatcherImpl::Impl::ExecuteSyncIO(
   // Execute MultiRead
   if (Status s =
           rep->file->MultiRead(io_opts, read_reqs.data(), read_reqs.size(),
-                               &direct_io_context, /*dbg=*/nullptr);
+                               &direct_io_context, dbg ? &*dbg : nullptr);
       !s.ok()) {
 #ifdef ROCKSDB_ASSERT_STATUS_CHECKED
     permit_unchecked_read_req_statuses();
@@ -1474,7 +1273,7 @@ Status IODispatcherImpl::Impl::ExecuteSyncIO(
       const auto& block_handle = job->block_handles[block_idx];
 
       Status create_status = CreateAndPinBlockFromBuffer(
-          job, block_handle, read_req.offset, read_req.result,
+          job, read_options, block_handle, read_req.offset, read_req.result,
           i < read_req_cleanups.size() ? read_req_cleanups[i]
                                        : SharedCleanablePtr(),
           read_scoped_io.read_buffer_requires_cleanup,

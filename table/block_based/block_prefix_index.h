@@ -4,7 +4,7 @@
 //  (found in the LICENSE.Apache file in the root directory).
 #pragma once
 
-#include <stdint.h>
+#include <cstdint>
 
 #include "db/dbformat.h"
 #include "rocksdb/status.h"
@@ -40,6 +40,12 @@ class BlockPrefixIndex {
   static Status Create(const SliceTransform* hash_key_extractor,
                        const Slice& prefixes, const Slice& prefix_meta,
                        BlockPrefixIndex** prefix_index);
+
+  // No copying allowed
+  BlockPrefixIndex(const BlockPrefixIndex&) = delete;
+  BlockPrefixIndex& operator=(const BlockPrefixIndex&) = delete;
+  BlockPrefixIndex(BlockPrefixIndex&&) = delete;
+  BlockPrefixIndex& operator=(BlockPrefixIndex&&) = delete;
 
   ~BlockPrefixIndex() {
     delete[] buckets_;

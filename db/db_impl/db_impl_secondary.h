@@ -45,6 +45,11 @@ class LogReaderContainer {
                                               reporter, true /*checksum*/,
                                               log_number);
   }
+  // No copying allowed
+  LogReaderContainer(const LogReaderContainer&) = delete;
+  LogReaderContainer& operator=(const LogReaderContainer&) = delete;
+  LogReaderContainer(LogReaderContainer&&) = delete;
+  LogReaderContainer& operator=(LogReaderContainer&&) = delete;
   log::FragmentBufferedReader* reader_;
   log::Reader::Reporter* reporter_;
   Status* status_;
@@ -56,10 +61,11 @@ class LogReaderContainer {
 
  private:
   struct LogReporter : public log::Reader::Reporter {
-    Env* env;
-    Logger* info_log;
+    Env* env = nullptr;
+    Logger* info_log = nullptr;
     std::string fname;
-    Status* status;  // nullptr if immutable_db_options_.paranoid_checks==false
+    // nullptr if immutable_db_options_.paranoid_checks==false
+    Status* status = nullptr;
     void Corruption(size_t bytes, const Status& s,
                     uint64_t /*log_number*/ = kMaxSequenceNumber) override {
       ROCKS_LOG_WARN(info_log, "%s%s: dropping %d bytes; %s",
@@ -117,6 +123,19 @@ class DBImplSecondary : public DBImpl {
                             MultiGetOutputMetadata* output_metadata,
                             const bool sorted_input = false) override;
 
+  using DBImpl::MultiGetEntityWithMetadata;
+  void MultiGetEntityWithMetadata(const ReadOptions& options, size_t num_keys,
+                                  ColumnFamilyHandle* const* column_families,
+                                  const Slice* keys,
+                                  PinnableWideColumns* results,
+                                  Status* statuses,
+                                  MultiGetOutputMetadata* output_metadata,
+                                  bool sorted_input = false) override;
+  void MultiGetEntityWithMetadata(
+      const ReadOptions& options, size_t num_keys, const Slice* keys,
+      PinnableAttributeGroups* results,
+      MultiGetOutputMetadata* output_metadata) override;
+
   using DBImpl::NewIterator;
   // Operations on the created iterators can return IOError due to files being
   // deleted by the primary. To avoid IOError in this case, application can
@@ -143,6 +162,8 @@ class DBImplSecondary : public DBImpl {
   Status NewIterators(const std::vector<ReadOptions>& read_options,
                       const std::vector<ColumnFamilyHandle*>& column_families,
                       std::vector<Iterator*>* iterators) override;
+
+  const Snapshot* GetSnapshot() override;
 
   using DBImpl::Put;
   Status Put(const WriteOptions& /*options*/,
@@ -272,11 +293,78 @@ class DBImplSecondary : public DBImpl {
     return Status::NotSupported("Not supported operation in secondary mode.");
   }
 
+  // A secondary shares the primary's DB folder, which only the primary may
+  // write. So these overrides reject column family creates, imports and drops
+  // before any write. ReactiveVersionSet returns NotSupported instead of
+  // writing the MANIFEST record, but with
+  // track_options_file_number_in_manifest, DBImpl writes an OPTIONS file into
+  // that folder before the MANIFEST record. DBImplFollower inherits these
+  // overrides, because a follower must not write a MANIFEST either. The create
+  // overloads without ReadOptions forward to the ones with ReadOptions below,
+  // and the import overload with one metadata forwards to the one with a vector
+  // of metadatas.
+  using DBImpl::CreateColumnFamily;
+  Status CreateColumnFamily(const ReadOptions& /*read_options*/,
+                            const WriteOptions& /*write_options*/,
+                            const ColumnFamilyOptions& /*cf_options*/,
+                            const std::string& /*column_family*/,
+                            ColumnFamilyHandle** /*handle*/) override {
+    return Status::NotSupported("Not supported operation in secondary mode.");
+  }
+
+  using DBImpl::CreateColumnFamilies;
+  Status CreateColumnFamilies(
+      const ReadOptions& /*read_options*/,
+      const WriteOptions& /*write_options*/,
+      const ColumnFamilyOptions& /*cf_options*/,
+      const std::vector<std::string>& /*column_family_names*/,
+      std::vector<ColumnFamilyHandle*>* /*handles*/) override {
+    return Status::NotSupported("Not supported operation in secondary mode.");
+  }
+  Status CreateColumnFamilies(
+      const ReadOptions& /*read_options*/,
+      const WriteOptions& /*write_options*/,
+      const std::vector<ColumnFamilyDescriptor>& /*column_families*/,
+      std::vector<ColumnFamilyHandle*>* /*handles*/) override {
+    return Status::NotSupported("Not supported operation in secondary mode.");
+  }
+
+  using DBImpl::CreateColumnFamilyWithImport;
+  Status CreateColumnFamilyWithImport(
+      const ColumnFamilyOptions& /*options*/,
+      const std::string& /*column_family_name*/,
+      const ImportColumnFamilyOptions& /*import_options*/,
+      const std::vector<const ExportImportFilesMetaData*>& /*metadatas*/,
+      ColumnFamilyHandle** /*handle*/) override {
+    return Status::NotSupported("Not supported operation in secondary mode.");
+  }
+
+  Status DropColumnFamily(ColumnFamilyHandle* /*column_family*/) override {
+    return Status::NotSupported("Not supported operation in secondary mode.");
+  }
+  Status DropColumnFamilies(
+      const std::vector<ColumnFamilyHandle*>& /*column_families*/) override {
+    return Status::NotSupported("Not supported operation in secondary mode.");
+  }
+
+  // ClipColumnFamily() first flushes the memtable and waits for that flush. A
+  // secondary never schedules a flush, so without this override the call waits
+  // forever when the memtable holds data replayed from the primary's WAL.
+  using DBImpl::ClipColumnFamily;
+  Status ClipColumnFamily(ColumnFamilyHandle* /*column_family*/,
+                          const Slice& /*begin*/,
+                          const Slice& /*end*/) override {
+    return Status::NotSupported("Not supported operation in secondary mode.");
+  }
+
   // Try to catch up with the primary by reading as much as possible from the
   // log files until there is nothing more to read or encounters an error. If
   // the amount of information in the log files to process is huge, this
   // method can take long time due to all the I/O and CPU costs.
   Status TryCatchUpWithPrimary() override;
+
+  // REQUIRES: mutex_ held
+  bool SecondaryHasMissingFiles() override;
 
   // Try to find log reader using log_number from log_readers_ map, initialize
   // if it doesn't exist
@@ -379,8 +467,10 @@ class DBImplSecondary : public DBImpl {
       std::vector<Iterator*>* iterators);
 
   // No copying allowed
-  DBImplSecondary(const DBImplSecondary&);
-  void operator=(const DBImplSecondary&);
+  DBImplSecondary(const DBImplSecondary&) = delete;
+  void operator=(const DBImplSecondary&) = delete;
+  DBImplSecondary(DBImplSecondary&&) = delete;
+  void operator=(DBImplSecondary&&) = delete;
 
   using DBImpl::Recover;
 
@@ -469,6 +559,7 @@ class DBImplSecondary : public DBImpl {
 
     // All output file numbers - for cleanup optimization
     std::vector<uint64_t> table_file_numbers;
+    std::vector<uint64_t> blob_file_numbers;
 
     bool HasLatestProgressFile() const {
       return latest_progress_filename.has_value();
@@ -480,6 +571,7 @@ class DBImplSecondary : public DBImpl {
       old_progress_filenames.clear();
       temp_progress_filenames.clear();
       table_file_numbers.clear();
+      blob_file_numbers.clear();
     }
   };
 
@@ -523,7 +615,7 @@ class DBImplSecondary : public DBImpl {
 
   Status PersistInitialCompactionProgress(
       log::Writer* compaction_progress_writer,
-      const CompactionProgress& compaction_progress);
+      CompactionProgress* compaction_progress);
 
   Status RenameCompactionProgressFile(const std::string& temp_file_path,
                                       std::string* final_file_path);

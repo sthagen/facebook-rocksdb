@@ -5,16 +5,20 @@
 
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <utility>
 
 #include "db/db_test_util.h"
 #include "db/version_edit.h"
+#include "file/filename.h"
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/advanced_options.h"
 #include "rocksdb/options.h"
 #include "rocksdb/perf_context.h"
 #include "rocksdb/sst_file_writer.h"
+#include "test_util/mock_time_env.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
 #include "util/defer.h"
@@ -2364,6 +2368,610 @@ TEST_F(ExternalSSTFileBasicTest,
   ASSERT_EQ("old-f", Get("f"));
 }
 
+// A universal L0->L0 compaction (always the case with num_levels=1) must not
+// pick a file that a concurrent atomic-replace ingestion is deleting while the
+// ingestion has released the DB mutex to write its MANIFEST record.
+TEST_F(ExternalSSTFileBasicTest,
+       AtomicReplaceRangeRacesWithIntraL0UniversalCompaction) {
+  Options options = CurrentOptions();
+  options.compaction_style = CompactionStyle::kCompactionStyleUniversal;
+  options.num_levels = 1;
+  options.level0_file_num_compaction_trigger = 3;
+  options.force_consistency_checks = true;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("a", "old-a"));
+  ASSERT_OK(Put("b", "old-b"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("c", "old-c"));
+  ASSERT_OK(Put("d", "old-d"));
+  ASSERT_OK(Flush());
+
+  std::atomic<bool> committing{false};
+  const auto ingest_thread_id = std::this_thread::get_id();
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"AtomicReplaceRangeCompactionRace:ManifestWrite",
+        "BackgroundCallCompaction:0"},
+       {"DBImpl::BackgroundCompaction():AfterPickCompaction",
+        "AtomicReplaceRangeCompactionRace:CompactionPicked"}});
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifest", [&](void*) {
+        if (!committing.load() ||
+            std::this_thread::get_id() != ingest_thread_id) {
+          return;
+        }
+        // DB mutex is released here. Let the queued background compaction
+        // pick from the current version, which still contains the file this
+        // ingestion is deleting.
+        TEST_SYNC_POINT("AtomicReplaceRangeCompactionRace:ManifestWrite");
+        // The picker can return no compaction when the replaced file is busy.
+        TEST_SYNC_POINT("AtomicReplaceRangeCompactionRace:CompactionPicked");
+      });
+  // Only the MANIFEST write of the commit phase, not of the prepare phase.
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::AddFile:MutexLock", [&](void*) {
+        if (std::this_thread::get_id() == ingest_thread_id) {
+          committing.store(true);
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  // The third L0 file triggers a compaction that is held before picking.
+  ASSERT_OK(Put("x", "old-x"));
+  ASSERT_OK(Put("y", "old-y"));
+  ASSERT_OK(Flush());
+
+  SstFileWriter sst_file_writer(EnvOptions(), options);
+  const std::string replacement_file = sst_files_dir_ + "replacement.sst";
+  ASSERT_OK(sst_file_writer.Open(replacement_file));
+  ASSERT_OK(sst_file_writer.Put("c", "new-c"));
+  ASSERT_OK(sst_file_writer.Finish());
+
+  IngestExternalFileArg arg;
+  arg.column_family = db_->DefaultColumnFamily();
+  arg.external_files = {replacement_file};
+  arg.options.snapshot_consistency = false;
+  // Fully contains the L0 file with "c" and "d", so it is deleted.
+  arg.atomic_replace_range = {{"c", "e"}};
+  ASSERT_OK(db_->IngestExternalFiles({arg}));
+  committing.store(false);
+
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  ASSERT_OK(dbfull()->TEST_GetBGError());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_EQ("old-a", Get("a"));
+  ASSERT_EQ("new-c", Get("c"));
+  ASSERT_EQ("NOT_FOUND", Get("d"));
+  ASSERT_EQ("old-x", Get("x"));
+}
+
+TEST_F(ExternalSSTFileBasicTest,
+       AtomicReplaceFullRangeRacesWithDeleteFilesInRanges) {
+  Options options = CurrentOptions();
+  options.compaction_style = CompactionStyle::kCompactionStyleUniversal;
+  options.num_levels = 2;
+  options.disable_auto_compactions = true;
+  options.force_consistency_checks = true;
+  DestroyAndReopen(options);
+
+  SstFileWriter sst_file_writer(EnvOptions(), options);
+  std::vector<std::string> old_files;
+  for (const auto& file_contents :
+       std::vector<std::vector<std::pair<std::string, std::string>>>{
+           {{"a", "old-a"}, {"b", "old-b"}},
+           {{"c", "old-c"}, {"d", "old-d"}}}) {
+    std::string file_path =
+        sst_files_dir_ + "old-" + std::to_string(old_files.size()) + ".sst";
+    ASSERT_OK(sst_file_writer.Open(file_path));
+    for (const auto& [key, value] : file_contents) {
+      ASSERT_OK(sst_file_writer.Put(key, value));
+    }
+    ASSERT_OK(sst_file_writer.Finish());
+    old_files.push_back(std::move(file_path));
+  }
+  ASSERT_OK(db_->IngestExternalFile(old_files, IngestExternalFileOptions()));
+  ASSERT_EQ("0,2", FilesPerLevel());
+
+  const std::string replacement_file = sst_files_dir_ + "replacement.sst";
+  ASSERT_OK(sst_file_writer.Open(replacement_file));
+  ASSERT_OK(sst_file_writer.Put("c", "new-c"));
+  ASSERT_OK(sst_file_writer.Finish());
+
+  IngestExternalFileArg arg;
+  arg.column_family = db_->DefaultColumnFamily();
+  arg.external_files = {replacement_file};
+  arg.options.snapshot_consistency = false;
+  arg.atomic_replace_range = {{nullptr, nullptr}};
+  std::unique_ptr<FileIngestionHandle> handle;
+  ASSERT_OK(db_->PrepareFileIngestion({arg}, &handle));
+  std::vector<std::unique_ptr<FileIngestionHandle>> handles;
+  handles.push_back(std::move(handle));
+
+  Status ingestion_status;
+  ColumnFamilyMetaData metadata;
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifest", [&](void*) {
+        SyncPoint::GetInstance()->DisableProcessing();
+        // Commit while deletion owns the file and has released the DB mutex.
+        ingestion_status = db_->CommitFileIngestionHandles(std::move(handles));
+        db_->GetColumnFamilyMetaData(&metadata);
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const RangeOpt range{"c", "e"};
+  ASSERT_OK(dbfull()->DeleteFilesInRanges(db_->DefaultColumnFamily(), &range, 1,
+                                          /*include_end=*/false));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_TRUE(ingestion_status.IsInvalidArgument())
+      << ingestion_status.ToString();
+  ASSERT_EQ(2U, metadata.levels[1].files.size());
+  ASSERT_FALSE(metadata.levels[1].files[0].being_compacted);
+  ASSERT_TRUE(metadata.levels[1].files[1].being_compacted);
+  ASSERT_EQ("old-a", Get("a"));
+  ASSERT_EQ("NOT_FOUND", Get("c"));
+  ASSERT_OK(dbfull()->TEST_GetBGError());
+
+  ASSERT_OK(db_->IngestExternalFiles({arg}));
+  ASSERT_EQ("NOT_FOUND", Get("a"));
+  ASSERT_EQ("new-c", Get("c"));
+  ASSERT_OK(dbfull()->TEST_GetBGError());
+}
+
+TEST_F(ExternalSSTFileBasicTest, AtomicReplaceRangeDeletesReplacedFiles) {
+  class DeletionListener : public EventListener {
+   public:
+    void OnTableFileDeleted(const TableFileDeletionInfo& info) override {
+      std::lock_guard<std::mutex> lock(mutex_);
+      deleted_.insert(TableFileNameToNumber(info.file_path));
+    }
+    std::set<uint64_t> Deleted() {
+      std::lock_guard<std::mutex> lock(mutex_);
+      return deleted_;
+    }
+
+   private:
+    std::mutex mutex_;
+    std::set<uint64_t> deleted_;
+  };
+  // With listeners, the ingestion also purges for its own files (see
+  // DBImpl::listener_pending_outputs_)
+  for (const bool with_listener : {false, true}) {
+    for (const bool background_purge : {false, true}) {
+      SCOPED_TRACE("with_listener=" + std::to_string(with_listener) +
+                   " background_purge=" + std::to_string(background_purge));
+      Options options = CurrentOptions();
+      // Otherwise a compaction could delete the replaced files
+      options.disable_auto_compactions = true;
+      options.avoid_unnecessary_blocking_io = background_purge;
+      auto listener = std::make_shared<DeletionListener>();
+      if (with_listener) {
+        options.listeners.push_back(listener);
+      }
+      DestroyAndReopen(options);
+
+      SstFileWriter sst_file_writer(EnvOptions(), options);
+      for (const std::string key : {"a", "c"}) {
+        const std::string file_path = sst_files_dir_ + "old-" + key + ".sst";
+        ASSERT_OK(sst_file_writer.Open(file_path));
+        ASSERT_OK(sst_file_writer.Put(key, "old-" + key));
+        ASSERT_OK(sst_file_writer.Finish());
+        ASSERT_OK(
+            db_->IngestExternalFile({file_path}, IngestExternalFileOptions()));
+      }
+      std::vector<LiveFileMetaData> old_files;
+      db_->GetLiveFilesMetaData(&old_files);
+      ASSERT_EQ(old_files.size(), 2U);
+
+      const std::string replacement_file = sst_files_dir_ + "replacement.sst";
+      ASSERT_OK(sst_file_writer.Open(replacement_file));
+      ASSERT_OK(sst_file_writer.Put("b", "new-b"));
+      ASSERT_OK(sst_file_writer.Finish());
+      IngestExternalFileArg arg;
+      arg.column_family = db_->DefaultColumnFamily();
+      arg.external_files = {replacement_file};
+      arg.options.snapshot_consistency = false;
+      arg.atomic_replace_range = {{nullptr, nullptr}};
+      ASSERT_OK(db_->IngestExternalFiles({arg}));
+      if (background_purge) {
+        ASSERT_OK(dbfull()->TEST_WaitForPurge());
+      }
+
+      const std::set<uint64_t> deleted = listener->Deleted();
+      for (const LiveFileMetaData& old_file : old_files) {
+        const std::string path =
+            MakeTableFileName(dbname_, old_file.file_number);
+        ASSERT_EQ(env_->FileExists(path).code(), Status::kNotFound) << path;
+        ASSERT_EQ(deleted.count(old_file.file_number), with_listener ? 1U : 0U)
+            << path;
+      }
+      ASSERT_EQ("NOT_FOUND", Get("a"));
+      ASSERT_EQ("new-b", Get("b"));
+
+      // A replaced file that an iterator still reads is kept until the iterator
+      // is destroyed
+      std::vector<LiveFileMetaData> replaced_files;
+      db_->GetLiveFilesMetaData(&replaced_files);
+      ASSERT_EQ(replaced_files.size(), 1U);
+      const std::string replaced_path =
+          MakeTableFileName(dbname_, replaced_files[0].file_number);
+      std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+      const std::string second_replacement_file =
+          sst_files_dir_ + "second-replacement.sst";
+      ASSERT_OK(sst_file_writer.Open(second_replacement_file));
+      ASSERT_OK(sst_file_writer.Put("d", "new-d"));
+      ASSERT_OK(sst_file_writer.Finish());
+      arg.external_files = {second_replacement_file};
+      ASSERT_OK(db_->IngestExternalFiles({arg}));
+      if (background_purge) {
+        ASSERT_OK(dbfull()->TEST_WaitForPurge());
+      }
+      ASSERT_OK(env_->FileExists(replaced_path));
+      iter->SeekToFirst();
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ(iter->key(), "b");
+      iter.reset();
+      if (background_purge) {
+        ASSERT_OK(dbfull()->TEST_WaitForPurge());
+      }
+      ASSERT_EQ(env_->FileExists(replaced_path).code(), Status::kNotFound);
+      ASSERT_EQ(listener->Deleted().count(replaced_files[0].file_number),
+                with_listener ? 1U : 0U);
+
+      // A replaced file flushed after the prepare is numbered above the
+      // ingestion's file numbers, so with a listener only a purge after the
+      // release of the ingestion's listener entry deletes it
+      const std::string third_replacement_file =
+          sst_files_dir_ + "third-replacement.sst";
+      ASSERT_OK(sst_file_writer.Open(third_replacement_file));
+      ASSERT_OK(sst_file_writer.Put("f", "new-f"));
+      ASSERT_OK(sst_file_writer.Finish());
+      arg.external_files = {third_replacement_file};
+      std::unique_ptr<FileIngestionHandle> handle;
+      ASSERT_OK(db_->PrepareFileIngestion({arg}, &handle));
+      ASSERT_OK(Put("e", "flushed-after-prepare"));
+      ASSERT_OK(Flush());
+      ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+      std::vector<LiveFileMetaData> files_before_commit;
+      db_->GetLiveFilesMetaData(&files_before_commit);
+      ASSERT_EQ(files_before_commit.size(), 2U);
+      ASSERT_OK(db_->CommitFileIngestionHandle(std::move(handle)));
+      if (background_purge) {
+        ASSERT_OK(dbfull()->TEST_WaitForPurge());
+      }
+      for (const LiveFileMetaData& f : files_before_commit) {
+        const std::string path = MakeTableFileName(dbname_, f.file_number);
+        ASSERT_EQ(env_->FileExists(path).code(), Status::kNotFound) << path;
+      }
+      ASSERT_EQ("NOT_FOUND", Get("e"));
+      ASSERT_EQ("new-f", Get("f"));
+    }
+  }
+}
+
+TEST_F(ExternalSSTFileBasicTest,
+       AtomicReplaceRangeNotSupportedWithFIFOCompaction) {
+  for (bool replace_all : {false, true}) {
+    SCOPED_TRACE(replace_all);
+    Options options = CurrentOptions();
+    options.compaction_style = kCompactionStyleFIFO;
+    options.num_levels = 1;
+    options.max_open_files = -1;
+    options.disable_auto_compactions = true;
+    DestroyAndReopen(options);
+
+    ASSERT_OK(Put("c", "old-c"));
+    ASSERT_OK(Put("d", "old-d"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(Put("x", "old-x"));
+    ASSERT_OK(Flush());
+    const auto old_files = GetLevelFileMetadatas(0);
+    ASSERT_EQ(2U, old_files.size());
+
+    SstFileWriter sst_file_writer(EnvOptions(), options);
+    const std::string replacement_file = sst_files_dir_ + "replacement.sst";
+    ASSERT_OK(sst_file_writer.Open(replacement_file));
+    ASSERT_OK(sst_file_writer.Put("c", "new-c"));
+    ASSERT_OK(sst_file_writer.Finish());
+
+    IngestExternalFileArg arg;
+    arg.column_family = db_->DefaultColumnFamily();
+    arg.external_files = {replacement_file};
+    arg.options.snapshot_consistency = false;
+    arg.options.move_files = true;
+    arg.atomic_replace_range = RangeOpt{};
+    if (!replace_all) {
+      arg.atomic_replace_range = {{"c", "e"}};
+    }
+    std::unique_ptr<FileIngestionHandle> handle;
+    ASSERT_TRUE(db_->PrepareFileIngestion({arg}, &handle).IsNotSupported());
+    ASSERT_EQ(nullptr, handle);
+    ASSERT_TRUE(db_->IngestExternalFiles({arg}).IsNotSupported());
+
+    ASSERT_OK(env_->FileExists(replacement_file));
+    ASSERT_EQ(old_files, GetLevelFileMetadatas(0));
+    for (auto* f : old_files) {
+      ASSERT_FALSE(f->being_compacted);
+    }
+    ASSERT_EQ("old-c", Get("c"));
+    ASSERT_EQ("old-d", Get("d"));
+    ASSERT_EQ("old-x", Get("x"));
+    ASSERT_OK(dbfull()->TEST_GetBGError());
+
+    arg.atomic_replace_range.reset();
+    ASSERT_OK(db_->IngestExternalFiles({arg}));
+    ASSERT_EQ("new-c", Get("c"));
+    ASSERT_EQ("old-d", Get("d"));
+    ASSERT_EQ("old-x", Get("x"));
+    ASSERT_OK(dbfull()->TEST_GetBGError());
+  }
+}
+
+TEST_F(ExternalSSTFileBasicTest,
+       AtomicReplaceRangeAvoidsRedundantTimestampScans) {
+  class ModificationTimeCountingEnv : public EnvWrapper {
+   public:
+    explicit ModificationTimeCountingEnv(Env* base) : EnvWrapper(base) {}
+    Status GetFileModificationTime(const std::string& fname,
+                                   uint64_t* file_mtime) override {
+      ++calls;
+      return target()->GetFileModificationTime(fname, file_mtime);
+    }
+    std::atomic<int> calls{0};
+  } counting_env(env_);
+  Defer close_db([&] { Close(); });
+
+  for (bool fail_commit : {false, true}) {
+    SCOPED_TRACE(fail_commit);
+    Options options = CurrentOptions();
+    options.env = &counting_env;
+    options.num_levels = 2;
+    options.max_open_files = -1;
+    options.paranoid_checks = true;
+    options.disable_auto_compactions = true;
+    options.periodic_compaction_seconds = 3600;
+    DestroyAndReopen(options);
+
+    bool seed_legacy_files = true;
+    SyncPoint::GetInstance()->SetCallBack(
+        "FileMetaData::FileMetaData", [&](void* p) {
+          if (seed_legacy_files) {
+            auto* f = static_cast<FileMetaData*>(p);
+            f->file_creation_time = kUnknownFileCreationTime;
+            f->oldest_ancestor_time = kUnknownOldestAncestorTime;
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    Defer clear_sync_points([&] {
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+    });
+
+    // Files written while the clock reads 0 record no creation time, like
+    // SstFileWriter files from older versions
+    auto zero_clock =
+        std::make_shared<MockSystemClock>(counting_env.GetSystemClock());
+    CompositeEnvWrapper legacy_writer_env(&counting_env, zero_clock);
+    Options legacy_writer_options = options;
+    legacy_writer_options.env = &legacy_writer_env;
+    SstFileWriter sst_file_writer(EnvOptions(), legacy_writer_options);
+    std::vector<std::string> old_files;
+    for (const auto& contents :
+         std::vector<std::vector<std::pair<std::string, std::string>>>{
+             {{"c", "old-c"}, {"d", "old-d"}}, {{"x", "old-x"}}}) {
+      std::string file_path =
+          sst_files_dir_ + "old-" + std::to_string(old_files.size()) + ".sst";
+      ASSERT_OK(sst_file_writer.Open(file_path));
+      for (const auto& [key, value] : contents) {
+        ASSERT_OK(sst_file_writer.Put(key, value));
+      }
+      ASSERT_OK(sst_file_writer.Finish());
+      old_files.push_back(std::move(file_path));
+    }
+    ASSERT_OK(db_->IngestExternalFile(old_files, IngestExternalFileOptions()));
+    seed_legacy_files = false;
+    const auto legacy_files = GetLevelFileMetadatas(1);
+    ASSERT_EQ(2U, legacy_files.size());
+    for (auto* f : legacy_files) {
+      ASSERT_EQ(kUnknownFileCreationTime, f->TryGetFileCreationTime());
+      ASSERT_EQ(kUnknownOldestAncestorTime, f->TryGetOldestAncestorTime());
+    }
+
+    env_->SetMockSleep();
+    env_->MockSleepForSeconds(3601);
+    auto* cfd =
+        static_cast<ColumnFamilyHandleImpl*>(db_->DefaultColumnFamily())->cfd();
+    {
+      InstrumentedMutexLock l(dbfull()->TEST_Mutex());
+      auto* vstorage = cfd->current()->storage_info();
+      vstorage->ComputeCompactionScore(cfd->ioptions(),
+                                       cfd->GetLatestMutableCFOptions(),
+                                       cfd->GetFullHistoryTsLow());
+      ASSERT_EQ(2U, vstorage->FilesMarkedForPeriodicCompaction().size());
+    }
+
+    const std::string replacement_file = sst_files_dir_ + "replacement.sst";
+    ASSERT_OK(sst_file_writer.Open(replacement_file));
+    ASSERT_OK(sst_file_writer.Put("c", "new-c"));
+    ASSERT_OK(sst_file_writer.Finish());
+    IngestExternalFileArg arg;
+    arg.column_family = db_->DefaultColumnFamily();
+    arg.external_files = {replacement_file};
+    arg.options.snapshot_consistency = false;
+    arg.atomic_replace_range = {{"c", "e"}};
+    std::unique_ptr<FileIngestionHandle> handle;
+    ASSERT_OK(db_->PrepareFileIngestion({arg}, &handle));
+
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:WriteManifest", [&](void*) {
+          EXPECT_EQ(0, counting_env.calls.load());
+          InstrumentedMutexLock l(dbfull()->TEST_Mutex());
+          const auto& periodic_files = cfd->current()
+                                           ->storage_info()
+                                           ->FilesMarkedForPeriodicCompaction();
+          ASSERT_EQ(1U, periodic_files.size());
+          EXPECT_EQ(legacy_files[1], periodic_files[0].second);
+          EXPECT_TRUE(legacy_files[0]->being_compacted);
+          EXPECT_FALSE(legacy_files[1]->being_compacted);
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionBuilder::Rep::LoadTableHandlers::AfterFindTable", [&](void* p) {
+          if (fail_commit) {
+            *static_cast<Status*>(p) = Status::TryAgain("Failed ingestion");
+          }
+        });
+    counting_env.calls.store(0);
+    Status status = db_->CommitFileIngestionHandle(std::move(handle));
+    if (fail_commit) {
+      ASSERT_TRUE(status.IsTryAgain()) << status.ToString();
+      EXPECT_EQ(2, counting_env.calls.load());
+      for (auto* f : legacy_files) {
+        ASSERT_FALSE(f->being_compacted);
+      }
+      {
+        InstrumentedMutexLock l(dbfull()->TEST_Mutex());
+        const auto& periodic_files =
+            cfd->current()->storage_info()->FilesMarkedForPeriodicCompaction();
+        ASSERT_EQ(2U, periodic_files.size());
+      }
+      ASSERT_EQ("old-c", Get("c"));
+      ASSERT_EQ("old-d", Get("d"));
+    } else {
+      ASSERT_OK(status);
+      EXPECT_EQ(1, counting_env.calls.load());
+      ASSERT_EQ("new-c", Get("c"));
+      ASSERT_EQ("NOT_FOUND", Get("d"));
+    }
+    ASSERT_EQ("old-x", Get("x"));
+    ASSERT_OK(dbfull()->TEST_GetBGError());
+  }
+}
+
+// After a grouped MANIFEST write, a compaction that was a follower releases
+// its inputs before it installs its SuperVersion. Atomic replace must select
+// files and assign levels from the current Version, not that stale
+// SuperVersion.
+TEST_F(ExternalSSTFileBasicTest, AtomicReplaceRangeRacesWithGroupedCompaction) {
+  Options options = CurrentOptions();
+  options.num_levels = 2;
+  options.disable_auto_compactions = true;
+  options.max_background_compactions = 1;
+  options.force_consistency_checks = true;
+  DestroyAndReopen(options);
+  // Deleting this file leads the grouped MANIFEST write.
+  ASSERT_OK(Put("a", "leader-a"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(1);
+
+  Options universal_options = options;
+  universal_options.compaction_style = kCompactionStyleUniversal;
+  universal_options.num_levels = 7;
+  universal_options.level0_file_num_compaction_trigger = 2;
+  universal_options.compression = kNoCompression;
+  CreateColumnFamilies({"follower"}, universal_options);
+  ColumnFamilyHandle* follower = handles_.back();
+  // Too large to be compacted with the L0 files, which then go to L5.
+  ASSERT_OK(
+      db_->Put(WriteOptions(), follower, "z", std::string(64 * 1024, 'z')));
+  ASSERT_OK(db_->Flush(FlushOptions(), follower));
+  ColumnFamilyMetaData metadata;
+  db_->GetColumnFamilyMetaData(follower, &metadata);
+  const auto& lmax_file = metadata.levels[0].files[0];
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(), follower,
+                              {lmax_file.db_path + lmax_file.name}, 6));
+  // The first L0 file partially overlaps [c, e), and the second is inside it.
+  ASSERT_OK(db_->Put(WriteOptions(), follower, "a", "old-a"));
+  ASSERT_OK(db_->Put(WriteOptions(), follower, "c", "old-c"));
+  ASSERT_OK(db_->Flush(FlushOptions(), follower));
+  ASSERT_OK(db_->Put(WriteOptions(), follower, "cc", "old-cc"));
+  ASSERT_OK(db_->Put(WriteOptions(), follower, "d", "old-d"));
+  ASSERT_OK(db_->Flush(FlushOptions(), follower));
+
+  SstFileWriter sst_file_writer(EnvOptions(), universal_options);
+  const std::string replacement_file = sst_files_dir_ + "replacement.sst";
+  ASSERT_OK(sst_file_writer.Open(replacement_file));
+  ASSERT_OK(sst_file_writer.Put("d", "new-d"));
+  ASSERT_OK(sst_file_writer.Finish());
+  IngestExternalFileArg arg;
+  arg.column_family = follower;
+  arg.external_files = {replacement_file};
+  arg.options.snapshot_consistency = false;
+  arg.atomic_replace_range = {{"c", "e"}};
+  std::unique_ptr<FileIngestionHandle> handle;
+  ASSERT_OK(db_->PrepareFileIngestion({arg}, &handle));
+
+  std::atomic<bool> grouping{false};
+  std::atomic<int> grouped_writers{0};
+  std::atomic<bool> follower_held{false};
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"GroupedCompactionRace:LeaderQueued", "BackgroundCallCompaction:0"},
+       {"GroupedCompactionRace:FollowerQueued",
+        "GroupedCompactionRace:BuildBatch"},
+       {"GroupedCompactionRace:FollowerHeld", "GroupedCompactionRace:Commit"},
+       {"GroupedCompactionRace:Committed",
+        "GroupedCompactionRace:ReleaseFollower"}});
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:BeforeWriterWaiting", [&](void*) {
+        if (!grouping.load()) {
+          return;
+        }
+        if (grouped_writers.fetch_add(1) == 0) {
+          // Let the compaction queue before the leader builds its batch.
+          dbfull()->TEST_UnlockMutex();
+          TEST_SYNC_POINT("GroupedCompactionRace:LeaderQueued");
+          TEST_SYNC_POINT("GroupedCompactionRace:BuildBatch");
+          dbfull()->TEST_LockMutex();
+        } else {
+          TEST_SYNC_POINT("GroupedCompactionRace:FollowerQueued");
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WakeUpAndDone", [&](void* p) {
+        if (follower_held.exchange(true)) {
+          return;
+        }
+        // The compaction released its inputs but has not installed its SV.
+        auto* mutex = static_cast<InstrumentedMutex*>(p);
+        mutex->Unlock();
+        TEST_SYNC_POINT("GroupedCompactionRace:FollowerHeld");
+        TEST_SYNC_POINT("GroupedCompactionRace:ReleaseFollower");
+        mutex->Lock();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  // Group only the MANIFEST writes after this options update.
+  ASSERT_OK(db_->EnableAutoCompaction({follower}));
+  grouping.store(true);
+  port::Thread leader([&] {
+    const RangeOpt range{"a", "c"};
+    ASSERT_OK(dbfull()->DeleteFilesInRanges(db_->DefaultColumnFamily(), &range,
+                                            1, /*include_end=*/false));
+  });
+  TEST_SYNC_POINT("GroupedCompactionRace:Commit");
+  leader.join();
+  grouping.store(false);
+  {
+    InstrumentedMutexLock l(dbfull()->TEST_Mutex());
+    auto* cfd = static_cast<ColumnFamilyHandleImpl*>(follower)->cfd();
+    ASSERT_NE(cfd->current(), cfd->GetSuperVersion()->current);
+  }
+  // Selecting from the stale SuperVersion would delete the second L0 file,
+  // which the compaction already removed.
+  ASSERT_OK(db_->CommitFileIngestionHandle(std::move(handle)));
+  // Assigning levels from it would place the tombstone below the compaction
+  // output in L5. Read before a later compaction can hide that.
+  std::string value;
+  ASSERT_TRUE(db_->Get(ReadOptions(), follower, "c", &value).IsNotFound());
+  ASSERT_OK(db_->Get(ReadOptions(), follower, "d", &value));
+  ASSERT_EQ("new-d", value);
+  TEST_SYNC_POINT("GroupedCompactionRace:Committed");
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
 TEST_F(ExternalSSTFileBasicTest,
        PartiallyReplaceDataWithMultipleStandaloneRangeDeletions) {
   Options options = CurrentOptions();
@@ -2565,8 +3173,262 @@ TEST_F(ExternalSSTFileBasicTest, StandaloneRangeDeletionEndKeyIsExclusive) {
   ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
 }
 
+// Background: in universal compaction, a compaction that starts with a
+// standalone range deletion file leaves out the input files of the other levels
+// that the deletion fully covers. The compaction then reads only the kept
+// files, and it cuts the range tombstones of each kept file to the atomic
+// compaction unit boundary of that file. These tests check that each kept file
+// uses its own boundary, so that its range tombstone keeps hiding older data.
+class ExternalSSTFileStandaloneRangeDelTest : public ExternalSSTFileBasicTest {
+ protected:
+  struct L5File {
+    std::vector<std::pair<std::string, std::string>> puts;
+    std::pair<std::string, std::string> range_tombstone;
+  };
+
+  // Writes an external SST file with `puts` (in key order) and at most one
+  // range tombstone, and returns its path.
+  std::string WriteFile(
+      const Options& options, const std::string& name,
+      const std::vector<std::pair<std::string, std::string>>& puts,
+      const std::pair<std::string, std::string>& range_tombstone = {}) {
+    SstFileWriter writer(EnvOptions(), options);
+    const std::string path = sst_files_dir_ + name;
+    EXPECT_OK(writer.Open(path));
+    for (const auto& kv : puts) {
+      EXPECT_OK(writer.Put(kv.first, kv.second));
+    }
+    if (!range_tombstone.first.empty()) {
+      EXPECT_OK(
+          writer.DeleteRange(range_tombstone.first, range_tombstone.second));
+    }
+    EXPECT_OK(writer.Finish());
+    return path;
+  }
+
+  // Ingests a standalone range deletion [`del_begin`, `del_end`), waits for the
+  // compaction it triggers, and checks that the compaction read
+  // `expected_num_input_files` files and left nothing in L4.
+  void IngestDeletionAndCompact(const Options& options,
+                                const std::string& del_begin,
+                                const std::string& del_end,
+                                size_t expected_num_input_files) {
+    num_input_files_ = 0;
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::MakeInputIterator:NewCompactionMergingIterator",
+        [this](void* arg) { num_input_files_ = *static_cast<size_t*>(arg); });
+    SyncPoint::GetInstance()->EnableProcessing();
+    const std::string rangedel =
+        WriteFile(options, "rangedel.sst", {}, {del_begin, del_end});
+    Status s = db_->IngestExternalFile({rangedel}, IngestExternalFileOptions());
+    if (s.ok()) {
+      s = dbfull()->TEST_WaitForCompact();
+    }
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_OK(s);
+    // The range deletion file plus the kept files.
+    ASSERT_EQ(expected_num_input_files, num_input_files_);
+    ASSERT_EQ(0, NumTableFilesAtLevel(4));
+  }
+
+  // Ingests `l6` into L6 and `l5_files` together into L5, then runs
+  // IngestDeletionAndCompact(). The compaction writes into L5, so L6 keeps
+  // the old values.
+  void BuildAndCompact(
+      const std::vector<std::pair<std::string, std::string>>& l6,
+      const std::vector<L5File>& l5_files, const std::string& del_begin,
+      const std::string& del_end, size_t expected_num_input_files) {
+    Options options = CurrentOptions();
+    options.compaction_style = CompactionStyle::kCompactionStyleUniversal;
+    DestroyAndReopen(options);
+    ASSERT_OK(db_->IngestExternalFile({WriteFile(options, "l6.sst", l6)},
+                                      IngestExternalFileOptions()));
+    ASSERT_EQ(1, NumTableFilesAtLevel(6));
+    std::vector<std::string> l5_names;
+    l5_names.reserve(l5_files.size());
+    for (size_t i = 0; i < l5_files.size(); i++) {
+      l5_names.push_back(WriteFile(options, "l5_" + std::to_string(i) + ".sst",
+                                   l5_files[i].puts,
+                                   l5_files[i].range_tombstone));
+    }
+    ASSERT_OK(db_->IngestExternalFile(l5_names, IngestExternalFileOptions()));
+    ASSERT_EQ(static_cast<int>(l5_files.size()), NumTableFilesAtLevel(5));
+    ASSERT_NO_FATAL_FAILURE(IngestDeletionAndCompact(
+        options, del_begin, del_end, expected_num_input_files));
+    ASSERT_EQ(1, NumTableFilesAtLevel(6));
+  }
+
+  // Written by the sync point callback, so it lives as long as the fixture.
+  size_t num_input_files_ = 0;
+};
+
+// L5 file 1 ["a", "b"] is covered by the deletion ["a", "d") and left out. File
+// 2 ["c", "z"] is kept and has the range tombstone ["d", "e"), which hides "d0"
+// in L6.
+TEST_F(ExternalSSTFileStandaloneRangeDelTest, FirstFileFilteredOut) {
+  ASSERT_NO_FATAL_FAILURE(
+      BuildAndCompact({{"a", "a0"}, {"d", "d0"}, {"z", "z0"}},
+                      {{{{"a", "a1"}, {"b", "b1"}}, {}},
+                       {{{"c", "c1"}, {"z", "z1"}}, {"d", "e"}}},
+                      "a", "d", /*expected_num_input_files=*/2));
+  EXPECT_EQ("NOT_FOUND", Get("a"));
+  EXPECT_EQ("NOT_FOUND", Get("b"));
+  EXPECT_EQ("NOT_FOUND", Get("c"));
+  EXPECT_EQ("NOT_FOUND", Get("d"));
+  EXPECT_EQ("z1", Get("z"));
+}
+
+// L5 file 2 ["c", "d"] is covered by the deletion ["b", "f") and left out. File
+// 1 ["a", "b"] and file 3 ["e", "z"] are kept. File 3 has the range tombstone
+// ["g", "h"), which hides "g0" in L6.
+TEST_F(ExternalSSTFileStandaloneRangeDelTest, MiddleFileFilteredOut) {
+  ASSERT_NO_FATAL_FAILURE(
+      BuildAndCompact({{"a", "a0"}, {"g", "g0"}, {"z", "z0"}},
+                      {{{{"a", "a1"}, {"b", "b1"}}, {}},
+                       {{{"c", "c1"}, {"d", "d1"}}, {}},
+                       {{{"e", "e1"}, {"z", "z1"}}, {"g", "h"}}},
+                      "b", "f", /*expected_num_input_files=*/3));
+  EXPECT_EQ("a1", Get("a"));
+  EXPECT_EQ("NOT_FOUND", Get("b"));
+  EXPECT_EQ("NOT_FOUND", Get("c"));
+  EXPECT_EQ("NOT_FOUND", Get("d"));
+  EXPECT_EQ("NOT_FOUND", Get("e"));
+  EXPECT_EQ("NOT_FOUND", Get("g"));
+  EXPECT_EQ("z1", Get("z"));
+}
+
+// Control: the deletion ["aa", "d") covers no L5 file fully, so no file is
+// left out.
+TEST_F(ExternalSSTFileStandaloneRangeDelTest, NoFileFilteredOut) {
+  ASSERT_NO_FATAL_FAILURE(
+      BuildAndCompact({{"a", "a0"}, {"d", "d0"}, {"z", "z0"}},
+                      {{{{"a", "a1"}, {"b", "b1"}}, {}},
+                       {{{"c", "c1"}, {"z", "z1"}}, {"d", "e"}}},
+                      "aa", "d", /*expected_num_input_files=*/3));
+  EXPECT_EQ("a1", Get("a"));
+  EXPECT_EQ("NOT_FOUND", Get("b"));
+  EXPECT_EQ("NOT_FOUND", Get("c"));
+  EXPECT_EQ("NOT_FOUND", Get("d"));
+  EXPECT_EQ("z1", Get("z"));
+}
+
+// The compaction writes into the last level, so no older data lies below it.
+// The kept L6 file ["c", "z"] still holds an older version of "x" under its own
+// range tombstone ["w", "y"), because a snapshot kept it when the file was
+// written. The snapshot is released before the deletion ["a", "cc") leaves out
+// the L6 file ["a", "b"]. The kept file's tombstone must still hide "x".
+TEST_F(ExternalSSTFileStandaloneRangeDelTest, LastLevelFilteredOut) {
+  Options options = CurrentOptions();
+  options.compaction_style = CompactionStyle::kCompactionStyleUniversal;
+  DestroyAndReopen(options);
+  ASSERT_OK(db_->IngestExternalFile(
+      {WriteFile(options, "l6.sst", {{"a", "a0"}, {"b", "b0"}})},
+      IngestExternalFileOptions()));
+  ASSERT_EQ(1, NumTableFilesAtLevel(6));
+
+  ASSERT_OK(Put("c", "c0"));
+  ASSERT_OK(Put("x", "x0"));
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(
+      db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "w", "y"));
+  ASSERT_OK(Put("z", "z0"));
+  ASSERT_OK(Flush());
+  std::vector<LiveFileMetaData> metas;
+  db_->GetLiveFilesMetaData(&metas);
+  std::string l0_name;
+  for (const auto& meta : metas) {
+    if (meta.level == 0) {
+      l0_name = meta.name;
+    }
+  }
+  ASSERT_FALSE(l0_name.empty());
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(), {l0_name}, 6));
+  ASSERT_EQ(2, NumTableFilesAtLevel(6));
+  ASSERT_EQ("x0", Get("x", snapshot));
+  db_->ReleaseSnapshot(snapshot);
+  ASSERT_EQ("NOT_FOUND", Get("x"));
+
+  ASSERT_NO_FATAL_FAILURE(IngestDeletionAndCompact(
+      options, "a", "cc", /*expected_num_input_files=*/2));
+  ASSERT_EQ(1, NumTableFilesAtLevel(6));
+  EXPECT_EQ("NOT_FOUND", Get("a"));
+  EXPECT_EQ("NOT_FOUND", Get("b"));
+  EXPECT_EQ("NOT_FOUND", Get("c"));
+  EXPECT_EQ("NOT_FOUND", Get("x"));
+  EXPECT_EQ("z0", Get("z"));
+}
+
+// A kept file is in one atomic compaction unit with a file that the deletion
+// leaves out. In this example, L5 holds three files: ["b", "c"], then
+// ["d", "e"@new] and ["e"@old, "m"]. The last two share the user key "e", so
+// they form one unit ["d", "m"]. The third file has the range tombstone
+// ["j", "l"), which hides "k0" in L6. The deletion ["b", "f") leaves out the
+// first two files. The kept third file keeps the boundary of its whole unit
+// ["d", "m"], which is wider than the file. The tombstone still hides "k0".
+TEST_F(ExternalSSTFileStandaloneRangeDelTest, KeptFileInUnitWithFilteredFile) {
+  Options options = CurrentOptions();
+  options.compaction_style = CompactionStyle::kCompactionStyleUniversal;
+  DestroyAndReopen(options);
+  ASSERT_OK(db_->IngestExternalFile(
+      {WriteFile(options, "l6.sst", {{"a", "a0"}, {"k", "k0"}, {"z", "z0"}})},
+      IngestExternalFileOptions()));
+  ASSERT_OK(db_->IngestExternalFile(
+      {WriteFile(options, "l5_0.sst", {{"b", "b1"}, {"c", "c1"}})},
+      IngestExternalFileOptions()));
+  ASSERT_EQ(1, NumTableFilesAtLevel(5));
+
+  // The snapshot keeps "e"@old, so the compaction below can cut its output
+  // between the two versions of "e".
+  ASSERT_OK(Put("d", "d1"));
+  ASSERT_OK(Put("e", "e_old"));
+  ASSERT_OK(
+      db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "j", "l"));
+  ASSERT_OK(Put("m", "m1"));
+  const Snapshot* snapshot = db_->GetSnapshot();
+  const SequenceNumber e_old_seqno = snapshot->GetSequenceNumber() - 2;
+  ASSERT_OK(Put("e", "e_new"));
+  ASSERT_OK(Flush());
+  std::vector<LiveFileMetaData> metas;
+  db_->GetLiveFilesMetaData(&metas);
+  std::string l0_name;
+  for (const auto& meta : metas) {
+    if (meta.level == 0) {
+      l0_name = meta.name;
+    }
+  }
+  ASSERT_FALSE(l0_name.empty());
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionOutputs::ShouldStopBefore::manual_decision", [&](void* arg) {
+        auto* pair = static_cast<std::pair<bool*, const Slice>*>(arg);
+        if (ExtractUserKey(pair->second) == "e" &&
+            GetInternalKeySeqno(pair->second) == e_old_seqno) {
+          *(pair->first) = true;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Status s = db_->CompactFiles(CompactionOptions(), {l0_name}, 5);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(s);
+  ASSERT_EQ(3, NumTableFilesAtLevel(5));
+  db_->ReleaseSnapshot(snapshot);
+  ASSERT_EQ("NOT_FOUND", Get("k"));
+
+  ASSERT_NO_FATAL_FAILURE(IngestDeletionAndCompact(
+      options, "b", "f", /*expected_num_input_files=*/2));
+  ASSERT_EQ(1, NumTableFilesAtLevel(6));
+  EXPECT_EQ("a0", Get("a"));
+  EXPECT_EQ("NOT_FOUND", Get("b"));
+  EXPECT_EQ("NOT_FOUND", Get("d"));
+  EXPECT_EQ("NOT_FOUND", Get("e"));
+  EXPECT_EQ("NOT_FOUND", Get("k"));
+  EXPECT_EQ("m1", Get("m"));
+  EXPECT_EQ("z0", Get("z"));
+}
+
 TEST_F(ExternalSSTFileBasicTest, IngestFileAfterDBPut) {
-  // Repro https://github.com/facebook/rocksdb/issues/6245.
+  // Repro https://github.com/meta/rocksdb/issues/6245.
   // Flush three files to L0. Ingest one more file to trigger L0->L1 compaction
   // via trivial move. The bug happened when L1 files were incorrectly sorted
   // resulting in an old value for "k" returned by `Get()`.

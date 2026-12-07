@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <future>
 #include <limits>
 #include <mutex>
 
@@ -157,7 +158,8 @@ TEST_F(DBFlushTest, FlushInLowPriThreadPool) {
   env_->SetBackgroundThreads(0, Env::HIGH);
 
   std::thread::id tid;
-  int num_flushes = 0, num_compactions = 0;
+  int num_flushes = 0;
+  int num_compactions = 0;
   SyncPoint::GetInstance()->SetCallBack(
       "DBImpl::BGWorkFlush", [&](void* /*arg*/) {
         if (tid == std::thread::id()) {
@@ -802,7 +804,7 @@ class TestFlushListener : public EventListener {
   std::vector<DB*> flushed_dbs_;
   int slowdown_count;
   int stop_count;
-  bool db_closing;
+  bool db_closing = false;
   std::atomic_bool db_closed;
   TableFileCreationInfo prev_fc_info_;
 
@@ -1017,7 +1019,9 @@ TEST_F(DBFlushTest, MemPurgeBasic) {
   std::string KEY7 = "IamKey7";
   std::string KEY8 = "IamKey8";
   std::string KEY9 = "IamKey9";
-  std::string RNDKEY1, RNDKEY2, RNDKEY3;
+  std::string RNDKEY1;
+  std::string RNDKEY2;
+  std::string RNDKEY3;
   const std::string NOT_FOUND = "NOT_FOUND";
 
   // Heavy overwrite workload,
@@ -1026,8 +1030,18 @@ TEST_F(DBFlushTest, MemPurgeBasic) {
   const size_t NUM_REPEAT = 100;
   const size_t RAND_KEYS_LENGTH = 57;
   const size_t RAND_VALUES_LENGTH = 10240;
-  std::string p_v1, p_v2, p_v3, p_v4, p_v5, p_v6, p_v7, p_v8, p_v9, p_rv1,
-      p_rv2, p_rv3;
+  std::string p_v1;
+  std::string p_v2;
+  std::string p_v3;
+  std::string p_v4;
+  std::string p_v5;
+  std::string p_v6;
+  std::string p_v7;
+  std::string p_v8;
+  std::string p_v9;
+  std::string p_rv1;
+  std::string p_rv2;
+  std::string p_rv3;
 
   // Insert a very first set of keys that will be
   // mempurged at least once.
@@ -1394,7 +1408,14 @@ TEST_F(DBFlushTest, MemPurgeDeleteAndDeleteRange) {
   const size_t NUM_REPEAT = 100;
   const size_t RAND_VALUES_LENGTH = 10240;
 
-  std::string key, value, p_v1, p_v2, p_v3, p_v3b, p_v4, p_v5;
+  std::string key;
+  std::string value;
+  std::string p_v1;
+  std::string p_v2;
+  std::string p_v3;
+  std::string p_v3b;
+  std::string p_v4;
+  std::string p_v5;
   int count = 0;
   const int EXPECTED_COUNT_FORLOOP = 3;
   const int EXPECTED_COUNT_END = 4;
@@ -1597,7 +1618,15 @@ TEST_F(DBFlushTest, MemPurgeAndCompactionFilter) {
   Random rnd(53);
   const size_t NUM_REPEAT = 1000;
   const size_t RAND_VALUES_LENGTH = 10240;
-  std::string p_v1, p_v2, p_v3, p_v4, p_v5, p_v6, p_v7, p_v8, p_v9;
+  std::string p_v1;
+  std::string p_v2;
+  std::string p_v3;
+  std::string p_v4;
+  std::string p_v5;
+  std::string p_v6;
+  std::string p_v7;
+  std::string p_v8;
+  std::string p_v9;
 
   p_v1 = rnd.RandomString(RAND_VALUES_LENGTH);
   p_v2 = rnd.RandomString(RAND_VALUES_LENGTH);
@@ -1687,11 +1716,13 @@ TEST_F(DBFlushTest, DISABLED_MemPurgeWALSupport) {
     ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
 
     std::vector<std::string> keys;
+    keys.reserve(KVSIZE);
     for (size_t k = 0; k < KVSIZE; k++) {
       keys.push_back("IamKey" + std::to_string(k));
     }
 
-    std::string RNDKEY, RNDVALUE;
+    std::string RNDKEY;
+    std::string RNDVALUE;
     const std::string NOT_FOUND = "NOT_FOUND";
 
     // Heavy overwrite workload,
@@ -1700,7 +1731,8 @@ TEST_F(DBFlushTest, DISABLED_MemPurgeWALSupport) {
     const size_t NUM_REPEAT = 100;
     const size_t RAND_KEY_LENGTH = 4096;
     const size_t RAND_VALUES_LENGTH = 1024;
-    std::vector<std::string> values_default(KVSIZE), values_pikachu(KVSIZE);
+    std::vector<std::string> values_default(KVSIZE);
+    std::vector<std::string> values_pikachu(KVSIZE);
 
     // Insert a very first set of keys that will be
     // mempurged at least once.
@@ -1888,7 +1920,8 @@ TEST_F(DBFlushTest, MemPurgeCorrectLogNumberAndSSTFileCreation) {
   const uint64_t NUM_RAND_INSERTS = 500;
   const uint64_t RAND_VALUES_LENGTH = 10240;
 
-  std::string key, value;
+  std::string key;
+  std::string value;
   std::vector<std::string> values(9, "");
 
   // Keys used to check that no SST file disappeared.
@@ -3159,7 +3192,7 @@ TEST_P(DBAtomicFlushTest, AtomicFlushRollbackSomeJobs) {
   Destroy(options);
 }
 
-TEST_P(DBAtomicFlushTest, FlushMultipleCFs_DropSomeBeforeRequestFlush) {
+TEST_P(DBAtomicFlushTest, FlushMultipleCFsDropSomeBeforeRequestFlush) {
   bool atomic_flush = GetParam();
   if (!atomic_flush) {
     return;
@@ -3188,7 +3221,7 @@ TEST_P(DBAtomicFlushTest, FlushMultipleCFs_DropSomeBeforeRequestFlush) {
 }
 
 TEST_P(DBAtomicFlushTest,
-       FlushMultipleCFs_DropSomeAfterScheduleFlushBeforeFlushJobRun) {
+       FlushMultipleCFsDropSomeAfterScheduleFlushBeforeFlushJobRun) {
   bool atomic_flush = GetParam();
   if (!atomic_flush) {
     return;
@@ -3452,7 +3485,8 @@ TEST_P(DBAtomicFlushTest, BgThreadNoWaitAfterManifestError) {
       {"BgFlushThr2:WaitToCommit", "BgFlushThr1:BeforeWriteManifest"},
   });
 
-  std::thread::id bg_flush_thr1, bg_flush_thr2;
+  std::thread::id bg_flush_thr1;
+  std::thread::id bg_flush_thr2;
   SyncPoint::GetInstance()->SetCallBack(
       "DBImpl::BackgroundCallFlush:start", [&](void*) {
         if (bg_flush_thr1 == std::thread::id()) {
@@ -3554,6 +3588,131 @@ TEST_P(DBAtomicFlushTest, NoWaitWhenWritesStopped) {
   stalled_writer.join();
 
   SyncPoint::GetInstance()->DisableProcessing();
+}
+
+// Reports the result of the automatic error recovery to a test. RocksDB calls
+// OnErrorRecoveryEnd() on every way out of the recovery: success, retries used
+// up, a fatal or non-retryable error, and shutdown.
+class RecoveryEndListener : public EventListener {
+ public:
+  // The default EventListener::OnErrorRecoveryBegin() leaves its Status copy
+  // unchecked, which fails the ASSERT_STATUS_CHECKED build.
+  void OnErrorRecoveryBegin(BackgroundErrorReason /*reason*/, Status bg_error,
+                            bool* /*auto_recovery*/) override {
+    bg_error.PermitUncheckedError();
+  }
+
+  void OnErrorRecoveryEnd(const BackgroundErrorRecoveryInfo& info) override {
+    // A later error, for example one during Close(), can call this again.
+    // Only the first call sets the result, because a promise takes only one
+    // value.
+    if (!ended_.exchange(true)) {
+      result_.set_value(info.new_bg_error.ok());
+    }
+  }
+
+  // Returns true when the recovery succeeded.
+  std::future<bool> GetResult() { return result_.get_future(); }
+
+ private:
+  std::atomic<bool> ended_{false};
+  std::promise<bool> result_;
+};
+
+// An atomic flush runs its flush jobs first and then syncs the output
+// directories, before it installs the results. If that directory sync fails,
+// nothing is installed, so the memtables picked by the jobs must become
+// flushable again. Otherwise the column family keeps a memtable that is marked
+// "flush in progress" forever: later flushes skip it, and the column family can
+// never flush again. The next flush that installs other column families moves
+// the last sequence number past its data, so with the WAL off a crash loses
+// that data.
+TEST_F(DBFlushTest, AtomicFlushRollsBackOnDirSyncError) {
+  auto fault_fs = std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem());
+  std::unique_ptr<Env> fault_env(NewCompositeEnv(fault_fs));
+  // Close the DB before fault_env goes away, also when an assertion fails.
+  Defer close_db([&]() { Close(); });
+  for (bool disable_wal : {true, false}) {
+    SCOPED_TRACE("disable_wal=" + std::to_string(disable_wal));
+    Options options = CurrentOptions();
+    options.env = fault_env.get();
+    options.create_if_missing = true;
+    options.atomic_flush = true;
+    options.disable_auto_compactions = true;
+    // The automatic recovery retries the failed flush right away.
+    options.max_bgerror_resume_count = 2;
+    options.bgerror_resume_retry_interval = 0;
+    // Close() then drops unflushed memtables, like a crash, when the WAL is
+    // off.
+    options.avoid_flush_during_shutdown = true;
+    auto recovery_listener = std::make_shared<RecoveryEndListener>();
+    options.listeners.push_back(recovery_listener);
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"pikachu"}, options);
+
+    WriteOptions write_options;
+    write_options.disableWAL = disable_wal;
+    ASSERT_OK(Put(0, "a", "v1", write_options));
+
+    // The atomic flush of the default column family has one flush job. When
+    // the job ends, fail the file system, so the directory sync that follows
+    // fails. The error is retryable, so writes continue after it. The callback
+    // holds copies, because it can run after an assertion has left this scope.
+    IOStatus dir_error = IOStatus::IOError("injected dir error");
+    dir_error.SetRetryable(true);
+    auto fail_dir_sync = std::make_shared<std::atomic<bool>>(true);
+    SyncPoint::GetInstance()->SetCallBack(
+        "FlushJob::End", [fault_fs, fail_dir_sync, dir_error](void*) {
+          if (fail_dir_sync->exchange(false)) {
+            fault_fs->SetFilesystemActive(false, dir_error);
+          }
+        });
+    // The recovery flush starts only after the write to the other column
+    // family below.
+    SyncPoint::GetInstance()->LoadDependency(
+        {{"DBFlushTest::AtomicFlushRollsBackOnDirSyncError:Written",
+          "RecoverFromRetryableBGIOError:BeforeStart"}});
+    SyncPoint::GetInstance()->EnableProcessing();
+    ASSERT_EQ(Flush(0).code(), Status::Code::kIOError);
+    fault_fs->SetFilesystemActive(true);
+
+    // The memtable of the failed flush is flushable again. Nothing can flush
+    // it before the check: the recovery waits for the write below, and other
+    // flushes are skipped while background work is stopped.
+    // EXPECT, not ASSERT: the recovery must not stay blocked on the write.
+    uint64_t flush_pending = 0;
+    EXPECT_TRUE(dbfull()->GetIntProperty(
+        handles_[0], DB::Properties::kMemTableFlushPending, &flush_pending));
+
+    // A newer write to the other column family. EXPECT, not ASSERT, for the
+    // same reason as above.
+    EXPECT_OK(Put(1, "b", "v2", write_options));
+    TEST_SYNC_POINT("DBFlushTest::AtomicFlushRollsBackOnDirSyncError:Written");
+    // Without the rollback, the recovery waits forever for the stuck memtable.
+    // So the test checks the memtable first, and fails instead of waiting for
+    // the recovery.
+    ASSERT_EQ(flush_pending, 1U);
+
+    // The recovery flushes the memtable of the failed flush.
+    ASSERT_TRUE(recovery_listener->GetResult().get());
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    SyncPoint::GetInstance()->ClearTrace();
+    ASSERT_OK(dbfull()->TEST_GetBGError());
+    // Later atomic flushes do not stall.
+    ASSERT_OK(Flush({0, 1}));
+    std::string num_imm;
+    ASSERT_TRUE(dbfull()->GetProperty(
+        handles_[0], DB::Properties::kNumImmutableMemTable, &num_imm));
+    ASSERT_EQ(num_imm, "0");
+    ASSERT_EQ(NumTableFilesAtLevel(0, 0), 1);
+    ASSERT_EQ(NumTableFilesAtLevel(0, 1), 1);
+
+    // Both writes survive a reopen.
+    ReopenWithColumnFamilies({kDefaultColumnFamilyName, "pikachu"}, options);
+    ASSERT_EQ(Get(0, "a"), "v1");
+    ASSERT_EQ(Get(1, "b"), "v2");
+  }
 }
 
 INSTANTIATE_TEST_CASE_P(DBFlushDirectIOTest, DBFlushDirectIOTest,
@@ -3866,7 +4025,7 @@ TEST_F(DBFlushTest, DBStuckAfterAtomicFlushError) {
   // Resume starts and waits for background job to finish, i.e., Flush1
   // Fill memtable again, trigger Flush2 for mem0
   // Flush2 will get error status, and not rollback mem0, see code in
-  // https://github.com/facebook/rocksdb/blob/b927ba5936216861c2c35ab68f50ba4a78e65747/db/db_impl/db_impl_compaction_flush.cc#L725
+  // https://github.com/meta/rocksdb/blob/b927ba5936216861c2c35ab68f50ba4a78e65747/db/db_impl/db_impl_compaction_flush.cc#L725
   //
   // DB is stuck since mem0 can never be picked now
   //
@@ -4227,9 +4386,14 @@ TEST_F(DBFlushTest, SuperBlockAlignmentValueDeltaEscape) {
 
   for (bool separate_kv : {false, true}) {
     SCOPED_TRACE("separate_kv=" + std::to_string(separate_kv));
-    std::vector<std::string> get7, iter7, get8, iter8;
-    int pad7 = 0, pad8 = 0;
-    bool delta7 = false, delta8 = false;
+    std::vector<std::string> get7;
+    std::vector<std::string> iter7;
+    std::vector<std::string> get8;
+    std::vector<std::string> iter8;
+    int pad7 = 0;
+    int pad8 = 0;
+    bool delta7 = false;
+    bool delta8 = false;
     build_and_read(7, separate_kv, &get7, &iter7, &pad7, &delta7);
     build_and_read(/*format_version=*/8, separate_kv, &get8, &iter8, &pad8,
                    &delta8);
@@ -4396,7 +4560,8 @@ TEST_F(DBFlushTest, FlushAfterReadPathRangeTombstoneInsertion) {
         // already immutable. Without the fix, this succeeds and creates
         // an entry count mismatch.
         cfh->cfd()->mem()->AddLogicallyRedundantRangeTombstone(
-            1 /* seq */, "b", "f", cfh->cfd()->GetIngestSstLock());
+            1 /* seq */, "b", "f", 0 /* version_number */,
+            cfh->cfd()->GetIngestSstLock());
       });
   SyncPoint::GetInstance()->EnableProcessing();
 

@@ -172,6 +172,7 @@ DEFINE_SYNC_AND_ASYNC(BlocklikeStatus<TBlocklike>,
         if (get_context) {
           switch (TBlocklike::kBlockType) {
             case BlockType::kIndex:
+            case BlockType::kUserDefinedIndex:
               ++get_context->get_context_stats_.num_index_read;
               break;
             case BlockType::kFilter:
@@ -293,6 +294,7 @@ DEFINE_SYNC_AND_ASYNC(BlocklikeStatus<TBlocklike>,
     if (get_context) {
       switch (TBlocklike::kBlockType) {
         case BlockType::kIndex:
+        case BlockType::kUserDefinedIndex:
           ++(get_context->get_context_stats_.num_index_read);
           break;
         case BlockType::kFilter:
@@ -403,6 +405,7 @@ DEFINE_SYNC_AND_ASYNC(TBlockIter*, BlockBasedTable::NewDataBlockIterator)(
   // 2. it's pointing to immortal source. If own_bytes is true then we are
   //    not reading data from the original source, whether immortal or not.
   //    Otherwise, the block is pinned iff the source is immortal.
+  // Relied upon by BlockBasedTableIterator::IsDataBlockFromImmortalSource().
   const bool block_contents_pinned =
       block.IsCached() ||
       (!block.GetValue()->own_bytes() && rep_->immortal_table);
@@ -466,6 +469,7 @@ DEFINE_SYNC_AND_ASYNC(TBlockIter*, BlockBasedTable::NewDataBlockIterator)(
   // 2. it's pointing to immortal source. If own_bytes is true then we are
   //    not reading data from the original source, whether immortal or not.
   //    Otherwise, the block is pinned iff the source is immortal.
+  // Relied upon by BlockBasedTableIterator::IsDataBlockFromImmortalSource().
   const bool block_contents_pinned =
       block.IsCached() ||
       (!block.GetValue()->own_bytes() && rep_->immortal_table);
@@ -536,17 +540,26 @@ DEFINE_SYNC_AND_ASYNC(Status, BlockBasedTable::Get)
   TEST_SYNC_POINT("BlockBasedTable::Get:AfterFilterMatch");
   if (may_match) {
     IndexBlockIter iiter_on_stack;
+    std::optional<FastPartitionIndexGetIter> fast_part_iiter_on_stack;
     // if prefix_extractor found in block differs from options, disable
     // BlockPrefixIndex. Only do this check when index_type is kHashSearch.
     bool need_upper_bound_check = false;
     if (rep_->index_type == BlockBasedTableOptions::kHashSearch) {
       need_upper_bound_check = PrefixExtractorChanged(prefix_extractor);
     }
-    auto iiter =
-        NewIndexIterator(read_options, need_upper_bound_check, &iiter_on_stack,
-                         get_context, &lookup_context);
+    InternalIteratorBase<IndexValue>* iiter = nullptr;
+    if (rep_->partition_index_reader != nullptr) {
+      iiter = rep_->partition_index_reader->TryNewFastGetIterator(
+          read_options, &iiter_on_stack, &fast_part_iiter_on_stack, get_context,
+          &lookup_context);
+    }
+    if (iiter == nullptr) {
+      iiter = NewIndexIterator(read_options, need_upper_bound_check,
+                               &iiter_on_stack, get_context, &lookup_context);
+    }
     std::unique_ptr<InternalIteratorBase<IndexValue>> iiter_unique_ptr;
-    if (iiter != &iiter_on_stack) {
+    if (iiter != &iiter_on_stack && (!fast_part_iiter_on_stack.has_value() ||
+                                     iiter != &(*fast_part_iiter_on_stack))) {
       iiter_unique_ptr.reset(iiter);
     }
 
@@ -785,9 +798,9 @@ DEFINE_SYNC_AND_ASYNC(void, BlockBasedTable::RetrieveMultipleBlocks)
     // If current block is adjacent to the previous one, at the same time,
     // compression is enabled and there is no compressed cache, we combine
     // the two block read as one.
-    // We don't combine block reads here in direct IO mode, because when doing
-    // direct IO read, the block requests will be realigned and merged when
-    // necessary.
+    // We don't combine block reads here in direct IO mode. MultiRead()
+    // realigns and merges direct IO requests when necessary, but the async_io
+    // path below reads each request on its own.
     if ((use_shared_buffer || use_fs_scratch) && !file->use_direct_io() &&
         prev_end == handle.offset()) {
       req_offset_for_block.emplace_back(prev_len);
@@ -844,14 +857,14 @@ DEFINE_SYNC_AND_ASYNC(void, BlockBasedTable::RetrieveMultipleBlocks)
     IOStatus s = file->PrepareIOOptions(options, opts, &dbg);
     if (s.ok()) {
 #if defined(WITH_COROUTINES)
-      // RandomAccessFileReader handles direct IO alignment and delegates to the
-      // file coroutine read path.
+      // RandomAccessFileReader handles direct IO alignment on both paths. On
+      // the async_io path each direct-IO request is aligned and read on its
+      // own, so adjacent blocks can read (and charge the rate limiter for) a
+      // shared aligned page twice. Each request keeps its aligned buffer in
+      // fs_scratch until the blocks below are parsed.
       if (batch->context()->use_coro_read()) {
         s = co_await file->MultiReadCoroutine(
             opts, &read_reqs[0], read_reqs.size(), &direct_io_context, &dbg);
-      } else if (file->use_direct_io()) {
-        s = file->MultiRead(opts, &read_reqs[0], read_reqs.size(),
-                            &direct_io_context, &dbg);
       } else {
         co_await batch->context()->reader().MultiReadAsync(
             file, opts, &read_reqs[0], read_reqs.size(), &dbg);
@@ -1026,17 +1039,27 @@ DEFINE_SYNC_AND_ASYNC(void, BlockBasedTable::MultiGet)
 
   if (!sst_file_range.empty()) {
     IndexBlockIter iiter_on_stack;
+    std::optional<FastPartitionIndexGetIter> fast_part_iiter_on_stack;
     // if prefix_extractor found in block differs from options, disable
     // BlockPrefixIndex. Only do this check when index_type is kHashSearch.
     bool need_upper_bound_check = false;
     if (rep_->index_type == BlockBasedTableOptions::kHashSearch) {
       need_upper_bound_check = PrefixExtractorChanged(prefix_extractor);
     }
-    auto iiter = NewIndexIterator(
-        read_options, need_upper_bound_check, &iiter_on_stack,
-        sst_file_range.begin()->get_context, &metadata_lookup_context);
+    InternalIteratorBase<IndexValue>* iiter = nullptr;
+    if (rep_->partition_index_reader != nullptr) {
+      iiter = rep_->partition_index_reader->TryNewFastGetIterator(
+          read_options, &iiter_on_stack, &fast_part_iiter_on_stack,
+          sst_file_range.begin()->get_context, &metadata_lookup_context);
+    }
+    if (iiter == nullptr) {
+      iiter = NewIndexIterator(
+          read_options, need_upper_bound_check, &iiter_on_stack,
+          sst_file_range.begin()->get_context, &metadata_lookup_context);
+    }
     std::unique_ptr<InternalIteratorBase<IndexValue>> iiter_unique_ptr;
-    if (iiter != &iiter_on_stack) {
+    if (iiter != &iiter_on_stack && (!fast_part_iiter_on_stack.has_value() ||
+                                     iiter != &(*fast_part_iiter_on_stack))) {
       iiter_unique_ptr.reset(iiter);
     }
 

@@ -7,9 +7,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
+#include <atomic>
+#include <chrono>
 #include <functional>
+#include <future>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -24,10 +28,51 @@
 #include "rocksdb/io_dispatcher.h"
 #include "rocksdb/iostats_context.h"
 #include "rocksdb/perf_context.h"
+#include "rocksdb/persistent_cache.h"
+#include "rocksdb/snapshot.h"
+#include "rocksdb/sst_file_reader.h"
 #include "table/block_based/flush_block_policy_impl.h"
 #include "test_util/testutil.h"
+#include "util/defer.h"
 #include "util/random.h"
 #include "utilities/merge_operators/string_append/stringappend2.h"
+
+#ifdef OS_LINUX
+namespace {
+struct QueryAbortState {
+  int check_count = 0;
+  int abort_after_check_count = -1;
+};
+
+QueryAbortState& GetQueryAbortState() {
+  static thread_local QueryAbortState state;
+  return state;
+}
+
+class ScopedQueryAbort {
+ public:
+  explicit ScopedQueryAbort(int abort_after_check_count) {
+    QueryAbortState& state = GetQueryAbortState();
+    state.check_count = 0;
+    state.abort_after_check_count = abort_after_check_count;
+  }
+
+  ~ScopedQueryAbort() { GetQueryAbortState().abort_after_check_count = -1; }
+
+  int check_count() const { return GetQueryAbortState().check_count; }
+};
+}  // namespace
+
+extern "C" bool RocksDbThreadYieldAndCheckAbort() {
+  QueryAbortState& state = GetQueryAbortState();
+  if (state.abort_after_check_count < 0) {
+    return false;
+  }
+  ++state.check_count;
+  return state.abort_after_check_count > 0 &&
+         state.check_count >= state.abort_after_check_count;
+}
+#endif  // OS_LINUX
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -44,6 +89,241 @@ class DBIteratorBaseTest : public DBTestBase {
   DBIteratorBaseTest()
       : DBTestBase("db_iterator_test", /*env_do_fsync=*/true) {}
 };
+
+#ifdef OS_LINUX
+TEST_F(DBIteratorBaseTest, PrefixSameAsStartDirectionChange) {
+  // prefix_same_as_start uses prefix seek even with total_order_seek=true (as
+  // forced by prefix_seek_opt_in_only) or auto_prefix_mode. On Next() after
+  // Prev(), the inner iterator stands on a key with another prefix (bbbb1).
+  // DBIter must reseek it to the current key; moving it without a reseek
+  // seeks the other children to bbbb1, where a prefix filter drops the child
+  // holding kkkk1 and kkkk3.
+  struct ReadCase {
+    const char* name;
+    bool opt_in;
+    bool total_order_seek;
+    bool auto_prefix_mode;
+  };
+  const std::vector<ReadCase> read_cases = {
+      {"prefix_same_as_start", false, false, false},
+      {"+total_order_seek", false, true, false},
+      {"+auto_prefix_mode", false, false, true},
+      {"+prefix_seek_opt_in_only", true, false, false},
+  };
+  for (bool memtable_bloom : {false, true}) {
+    for (const ReadCase& rc : read_cases) {
+      SCOPED_TRACE(std::string(rc.name) +
+                   (memtable_bloom ? " memtable_bloom" : " sst_filter"));
+      Options options = CurrentOptions();
+      options.disable_auto_compactions = true;
+      options.prefix_extractor.reset(NewFixedPrefixTransform(4));
+      options.prefix_seek_opt_in_only = rc.opt_in;
+      BlockBasedTableOptions table_options;
+      if (memtable_bloom) {
+        options.memtable_prefix_bloom_size_ratio = 0.1;
+      } else {
+        table_options.filter_policy.reset(NewBloomFilterPolicy(10, false));
+        table_options.whole_key_filtering = false;
+      }
+      options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+      DestroyAndReopen(options);
+      // The child that gets filtered has prefix kkkk only: the SST for the
+      // SST filter case, the memtable for the memtable bloom case.
+      const std::vector<std::string> kkkk_only = {"kkkk1", "kkkk3"};
+      const std::vector<std::string> mixed = {"bbbb1", "kkkk2"};
+      for (const std::string& key : memtable_bloom ? mixed : kkkk_only) {
+        ASSERT_OK(Put(key, "v"));
+      }
+      ASSERT_OK(Flush());
+      for (const std::string& key : memtable_bloom ? kkkk_only : mixed) {
+        ASSERT_OK(Put(key, "v"));
+      }
+
+      ReadOptions ro;
+      ro.prefix_same_as_start = true;
+      ro.total_order_seek = rc.total_order_seek;
+      ro.auto_prefix_mode = rc.auto_prefix_mode;
+      std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+      iter->Seek("kkkk1");
+      std::vector<std::string> keys;
+      // Seek, Next, Prev, then Next until the end of the prefix.
+      for (int step = 0; iter->Valid(); ++step) {
+        keys.push_back(iter->key().ToString());
+        if (step == 1) {
+          iter->Prev();
+        } else {
+          iter->Next();
+        }
+      }
+      ASSERT_OK(iter->status());
+      const std::vector<std::string> expected = {"kkkk1", "kkkk2", "kkkk1",
+                                                 "kkkk2", "kkkk3"};
+      EXPECT_EQ(expected, keys);
+    }
+  }
+}
+
+TEST_F(DBIteratorBaseTest, PrefixSameAsStartWithExplicitBounds) {
+  // prefix_same_as_start implies a bound at the end of the seek prefix. With
+  // or without auto_prefix_mode, the iterator returns only keys within both
+  // that implied bound and the explicit iterate_lower_bound /
+  // iterate_upper_bound, whichever is narrower.
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.prefix_extractor.reset(NewFixedPrefixTransform(4));
+  BlockBasedTableOptions table_options;
+  table_options.filter_policy.reset(NewBloomFilterPolicy(10, false));
+  table_options.whole_key_filtering = false;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  DestroyAndReopen(options);
+  for (const char* key : {"kkkj9", "kkkk1", "kkkk5"}) {
+    ASSERT_OK(Put(key, "v"));
+  }
+  ASSERT_OK(Flush());
+  for (const char* key : {"kkkk3", "kkkl1"}) {
+    ASSERT_OK(Put(key, "v"));
+  }
+
+  struct BoundCase {
+    const char* name;
+    const char* bound;
+    std::vector<std::string> expected;
+  };
+  const std::vector<BoundCase> forward_cases = {
+      {"upper bound inside prefix", "kkkk4", {"kkkk1", "kkkk3"}},
+      {"upper bound past prefix", "kkkm", {"kkkk1", "kkkk3", "kkkk5"}},
+  };
+  const std::vector<BoundCase> backward_cases = {
+      {"lower bound inside prefix", "kkkk2", {"kkkk5", "kkkk3"}},
+      {"lower bound before prefix", "kkkj", {"kkkk5", "kkkk3", "kkkk1"}},
+  };
+  for (bool auto_prefix_mode : {false, true}) {
+    ReadOptions ro;
+    ro.prefix_same_as_start = true;
+    ro.auto_prefix_mode = auto_prefix_mode;
+    for (const BoundCase& bc : forward_cases) {
+      SCOPED_TRACE(std::string(bc.name) +
+                   (auto_prefix_mode ? " auto_prefix_mode" : ""));
+      Slice upper_bound(bc.bound);
+      ro.iterate_upper_bound = &upper_bound;
+      std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+      std::vector<std::string> keys;
+      for (iter->Seek("kkkk1"); iter->Valid(); iter->Next()) {
+        keys.push_back(iter->key().ToString());
+      }
+      ASSERT_OK(iter->status());
+      EXPECT_EQ(bc.expected, keys);
+    }
+    ro.iterate_upper_bound = nullptr;
+    for (const BoundCase& bc : backward_cases) {
+      SCOPED_TRACE(std::string(bc.name) +
+                   (auto_prefix_mode ? " auto_prefix_mode" : ""));
+      Slice lower_bound(bc.bound);
+      ro.iterate_lower_bound = &lower_bound;
+      std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+      std::vector<std::string> keys;
+      for (iter->SeekForPrev("kkkk5"); iter->Valid(); iter->Prev()) {
+        keys.push_back(iter->key().ToString());
+      }
+      ASSERT_OK(iter->status());
+      EXPECT_EQ(bc.expected, keys);
+    }
+    ro.iterate_lower_bound = nullptr;
+  }
+}
+
+TEST_F(DBIteratorBaseTest, PrevChecksQueryAbort) {
+  ASSERT_OK(Put("a", "va"));
+  ASSERT_OK(Put("b", "vb"));
+  ASSERT_OK(Put("c", "vc"));
+
+  for (int abort_after_check_count = 1; abort_after_check_count <= 2;
+       ++abort_after_check_count) {
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+    iter->Seek("c");
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_OK(iter->status());
+
+    ScopedQueryAbort abort(abort_after_check_count);
+    iter->Prev();
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_TRUE(iter->status().IsAborted());
+  }
+}
+
+TEST_F(DBIteratorBaseTest, ForwardMergeChecksQueryAbort) {
+  Options options = CurrentOptions();
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("b", "base"));
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_OK(db_->Merge(WriteOptions(), "b", "operand"));
+  }
+
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+  {
+    ScopedQueryAbort abort(/*abort_after_check_count=*/0);
+    iter->Seek("b");
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(iter->key(), "b");
+    ASSERT_EQ(iter->value(), "base,operand,operand,operand,operand");
+    ASSERT_EQ(abort.check_count(), 4);
+  }
+
+  iter.reset(db_->NewIterator(ReadOptions()));
+  {
+    ScopedQueryAbort abort(/*abort_after_check_count=*/3);
+    iter->Seek("b");
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_TRUE(iter->status().IsAborted());
+    ASSERT_EQ(abort.check_count(), 3);
+  }
+}
+
+TEST_F(DBIteratorBaseTest, PrevReseekMergeChecksQueryAbort) {
+  Options options = CurrentOptions();
+  options.max_sequential_skip_in_iterations = 2;
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("a", "va"));
+  ASSERT_OK(Put("b", "base"));
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_OK(db_->Merge(WriteOptions(), "b", "operand"));
+  }
+  ASSERT_OK(Put("c", "vc"));
+
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+  iter->Seek("c");
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_OK(iter->status());
+
+  {
+    ScopedQueryAbort abort(/*abort_after_check_count=*/0);
+    iter->Prev();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(iter->key(), "b");
+    // One check reaches "b", two trigger the reseek, four scan merge
+    // operands, and three finish positioning before "b".
+    ASSERT_EQ(abort.check_count(), 10);
+  }
+
+  iter.reset(db_->NewIterator(ReadOptions()));
+  iter->Seek("c");
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_OK(iter->status());
+  {
+    ScopedQueryAbort abort(/*abort_after_check_count=*/4);
+    iter->Prev();
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_TRUE(iter->status().IsAborted());
+    ASSERT_EQ(abort.check_count(), 4);
+  }
+}
+#endif  // OS_LINUX
 
 TEST_F(DBIteratorBaseTest, APICallsWithPerfContext) {
   // Set up the DB
@@ -228,6 +508,9 @@ TEST_F(DBIteratorBaseTest, PrepareWithMultiScanAllowsSingleUnboundedRange) {
   ASSERT_OK(Put("c", "vc"));
   ASSERT_OK(Flush());
   MoveFilesToLevel(1);
+  // L0 table iterators receive the unbounded Prepare() directly.
+  ASSERT_OK(Put("d", "vd"));
+  ASSERT_OK(Flush());
 
   MultiScanArgs scan_opts(BytewiseComparator());
   scan_opts.insert(Slice("b"));
@@ -240,7 +523,7 @@ TEST_F(DBIteratorBaseTest, PrepareWithMultiScanAllowsSingleUnboundedRange) {
   for (iter->Seek("b"); iter->Valid(); iter->Next()) {
     keys.push_back(iter->key().ToString());
   }
-  ASSERT_EQ(keys, std::vector<std::string>({"b", "c"}));
+  ASSERT_EQ(keys, std::vector<std::string>({"b", "c", "d"}));
   ASSERT_FALSE(iter->Valid());
   ASSERT_OK(iter->status());
 }
@@ -476,6 +759,133 @@ TEST_F(DBIteratorBaseTest, PrepareWithMultiScanPrunesNonIntersectingMemTables) {
   ASSERT_OK(db_->ContinueBackgroundWork());
 }
 
+// Prepare() on an iterator that is already positioned must discard that
+// position and yield the same results as on a fresh iterator. The test needs
+// an L0 file, because L0 table iterators receive Prepare() directly from the
+// merging iterator rather than through LevelIterator, so they are positioned
+// on a data block.
+TEST_F(DBIteratorBaseTest, PrepareWithMultiScanAfterPositioning) {
+  // Other tests can leave counting disabled on this thread.
+  const PerfLevel prev_perf_level = GetPerfLevel();
+  SetPerfLevel(kEnableCount);
+  Defer restore_perf_level(
+      [prev_perf_level]() { SetPerfLevel(prev_perf_level); });
+
+  constexpr int kNumKeys = 200;
+  std::vector<std::string> keys;
+  for (int i = 0; i <= kNumKeys; ++i) {
+    keys.push_back(Key(i));
+  }
+  const std::string l1_value(50, '1');
+  const std::string l0_value(50, '0');
+  const std::vector<std::pair<int, int>> ranges = {{10, 20}, {120, 140}};
+
+  struct Case {
+    const char* name;
+    std::function<void(Iterator*)> position;
+    bool reverse;
+  };
+  const std::vector<Case> cases = {
+      {"Seek inside a range", [&](Iterator* it) { it->Seek(keys[15]); }, false},
+      {"Seek outside the ranges", [&](Iterator* it) { it->Seek(keys[190]); },
+       false},
+      {"Seek then Next",
+       [&](Iterator* it) {
+         it->Seek(keys[5]);
+         for (int i = 0; i < 10; ++i) {
+           it->Next();
+         }
+       },
+       false},
+      {"SeekToFirst", [](Iterator* it) { it->SeekToFirst(); }, false},
+      {"SeekToLast", [](Iterator* it) { it->SeekToLast(); }, false},
+      {"SeekForPrev", [&](Iterator* it) { it->SeekForPrev(keys[130]); }, false},
+      {"Seek then reverse MultiScan", [&](Iterator* it) { it->Seek(keys[15]); },
+       true},
+  };
+
+  for (bool first_key_index : {false, true}) {
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.compression = kNoCompression;
+    BlockBasedTableOptions table_options;
+    table_options.block_size = 256;
+    if (first_key_index) {
+      table_options.index_type =
+          BlockBasedTableOptions::IndexType::kBinarySearchWithFirstKey;
+    }
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+    for (int i = 0; i < kNumKeys; ++i) {
+      ASSERT_OK(Put(keys[i], l1_value));
+    }
+    ASSERT_OK(Flush());
+    MoveFilesToLevel(1);
+    for (int i = 0; i < kNumKeys; i += 7) {
+      ASSERT_OK(Put(keys[i], l0_value));
+    }
+    ASSERT_OK(Flush());
+    ASSERT_EQ(1, NumTableFilesAtLevel(0));
+    ASSERT_EQ(1, NumTableFilesAtLevel(1));
+
+    for (bool pin_data : {false, true}) {
+      for (const Case& c : cases) {
+        SCOPED_TRACE(std::string(c.name) +
+                     " first_key_index=" + std::to_string(first_key_index) +
+                     " pin_data=" + std::to_string(pin_data));
+        Slice lower_bound = keys[0];
+        Slice upper_bound = keys[kNumKeys];
+        ReadOptions read_options;
+        read_options.pin_data = pin_data;
+        read_options.iterate_lower_bound = &lower_bound;
+        read_options.iterate_upper_bound = &upper_bound;
+        std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+        c.position(iter.get());
+        ASSERT_TRUE(iter->Valid());
+        ASSERT_OK(iter->status());
+
+        MultiScanArgs scan_opts(BytewiseComparator());
+        scan_opts.reverse = c.reverse;
+        for (const auto& range : ranges) {
+          scan_opts.insert(keys[range.first], keys[range.second]);
+        }
+        get_perf_context()->Reset();
+        iter->Prepare(scan_opts);
+        ASSERT_OK(iter->status());
+        ASSERT_FALSE(iter->Valid());
+        // The L0 table iterator took the MultiScan path.
+        ASSERT_GT(get_perf_context()->multiscan_prepare_count, 0);
+
+        std::vector<std::pair<std::string, std::string>> expected;
+        std::vector<std::pair<std::string, std::string>> actual;
+        for (const auto& range : ranges) {
+          lower_bound = keys[range.first];
+          upper_bound = keys[range.second];
+          if (c.reverse) {
+            for (int i = range.second - 1; i >= range.first; --i) {
+              expected.emplace_back(keys[i], i % 7 == 0 ? l0_value : l1_value);
+            }
+            for (iter->SeekForPrev(upper_bound); iter->Valid(); iter->Prev()) {
+              actual.emplace_back(iter->key().ToString(),
+                                  iter->value().ToString());
+            }
+          } else {
+            for (int i = range.first; i < range.second; ++i) {
+              expected.emplace_back(keys[i], i % 7 == 0 ? l0_value : l1_value);
+            }
+            for (iter->Seek(lower_bound); iter->Valid(); iter->Next()) {
+              actual.emplace_back(iter->key().ToString(),
+                                  iter->value().ToString());
+            }
+          }
+          ASSERT_OK(iter->status());
+        }
+        ASSERT_EQ(expected, actual);
+      }
+    }
+  }
+}
+
 // Test param:
 //   bool: whether to pass read_callback to NewIterator().
 class DBIteratorTest : public DBIteratorBaseTest,
@@ -572,7 +982,8 @@ TEST_P(DBIteratorTest, PersistedTierOnIterator) {
 
 TEST_P(DBIteratorTest, NonBlockingIteration) {
   do {
-    ReadOptions non_blocking_opts, regular_opts;
+    ReadOptions non_blocking_opts;
+    ReadOptions regular_opts;
     anon::OptionsOverride options_override;
     options_override.full_block_cache = true;
     Options options = CurrentOptions(options_override);
@@ -1092,8 +1503,8 @@ TEST_F(DBIteratorTest, ReseekUponDirectionChange) {
   options.create_if_missing = true;
   options.prefix_extractor.reset(NewFixedPrefixTransform(1));
   options.statistics = ROCKSDB_NAMESPACE::CreateDBStatistics();
-  options.merge_operator.reset(
-      new StringAppendTESTOperator(/*delim_char=*/' '));
+  options.merge_operator = std::make_shared<StringAppendTESTOperator>(
+      /*delim_char=*/' ');
   DestroyAndReopen(options);
   ASSERT_OK(Put("foo", "value"));
   ASSERT_OK(Put("bar", "value"));
@@ -1439,6 +1850,82 @@ TEST_P(DBIteratorTest, IteratorSeekAfterCfDrop) {
   iter->SeekToFirst();
   ASSERT_EQ(IterStatus(iter), "foo->drop-cf-then-seek-iter");
   delete iter;
+}
+
+namespace {
+// A passing run never waits this long: each wait ends as soon as its event
+// happens. The limit is long so that a slow or loaded host does not fail by
+// accident. Only a regression waits the full time, and then the test fails
+// instead of hanging.
+constexpr std::chrono::minutes kDBMutexTestTimeout{5};
+
+// Holds the DB mutex on this thread while `work` runs on another thread,
+// until `event` is ready or kDBMutexTestTimeout passes. Then releases the
+// mutex, joins the other thread, and returns whether `event` was ready while
+// the mutex was held. The caller must not hold the DB mutex.
+bool RunWhileHoldingDBMutex(DBImpl* db, std::function<void()> work,
+                            std::future<void> event) {
+  db->TEST_LockMutex();
+  port::Thread worker(std::move(work));
+  const bool ready =
+      event.wait_for(kDBMutexTestTimeout) == std::future_status::ready;
+  db->TEST_UnlockMutex();
+  worker.join();
+  return ready;
+}
+}  // namespace
+
+// While the iterator's column family is live, the column family set, the
+// column family handle and the current SuperVersion each hold a reference to
+// it, so the iterator never drops one of the last two references and its
+// destruction does not wait for the DB mutex.
+TEST_F(DBIteratorBaseTest, IteratorDestroyDoesNotWaitForDBMutex) {
+  CreateAndReopenWithCF({"pikachu"}, CurrentOptions());
+  ASSERT_OK(Put(1, "foo", "v"));
+
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions(), handles_[1]));
+  iter->SeekToFirst();
+  ASSERT_EQ(IterStatus(iter.get()), "foo->v");
+
+  std::promise<void> destroyed;
+  const bool destroyed_while_held = RunWhileHoldingDBMutex(
+      dbfull(),
+      [&] {
+        iter.reset();
+        destroyed.set_value();
+      },
+      destroyed.get_future());
+  ASSERT_TRUE(destroyed_while_held);
+}
+
+// After the column family is dropped and its handle destroyed, only the
+// current SuperVersion and the iterator hold references to it, so destroying
+// the iterator drops one of the last two references. It must take the DB
+// mutex. This test asserts that iterator destruction reaches the pre-lock hook.
+// It does not assert that the SuperVersion or column family is freed.
+TEST_F(DBIteratorBaseTest, IteratorDestroyAfterCfDropWaitsForDBMutex) {
+  CreateAndReopenWithCF({"pikachu"}, CurrentOptions());
+  ASSERT_OK(Put(1, "foo", "v"));
+
+  ColumnFamilyHandle* cf = handles_[1];
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions(), cf));
+  iter->SeekToFirst();
+  ASSERT_EQ(IterStatus(iter.get()), "foo->v");
+
+  ASSERT_OK(db_->DropColumnFamily(cf));
+  ASSERT_OK(db_->DestroyColumnFamilyHandle(cf));
+  handles_.erase(std::begin(handles_) + 1);
+
+  std::promise<void> reached_lock;
+  SyncPoint::GetInstance()->SetCallBack(
+      "ArenaWrappedDBIter::ColumnFamilyDataUnrefDeleter:BeforeDBMutexLock",
+      [&](void*) { reached_lock.set_value(); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const bool reached_lock_while_held = RunWhileHoldingDBMutex(
+      dbfull(), [&] { iter.reset(); }, reached_lock.get_future());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(reached_lock_while_held);
 }
 
 // SetOptions not defined in ROCKSDB LITE
@@ -2189,6 +2676,599 @@ TEST_P(DBIteratorTest, PinnedDataIteratorMultipleFiles) {
   delete iter;
 }
 
+// The PinnedDataIteratorImmortalMmap* tests below are heavy (thousands of
+// seeks plus full scans over a multi-level DB), so they are skipped under
+// Valgrind like the neighbouring PinnedDataIteratorRandomized tests.
+#if !defined(ROCKSDB_VALGRIND_RUN) || defined(ROCKSDB_FULL_VALGRIND_RUN)
+namespace {
+// Forces TableReaderOptions::immortal, like a wrapping factory may do for a
+// DB whose table files never go away.
+class ImmortalTableFactory : public TableFactory {
+ public:
+  explicit ImmortalTableFactory(std::shared_ptr<TableFactory> inner)
+      : inner_(std::move(inner)) {}
+  const char* Name() const override { return "ImmortalTableFactory"; }
+  using TableFactory::NewTableReader;
+  Status NewTableReader(const ReadOptions& ro, const TableReaderOptions& tro,
+                        std::unique_ptr<RandomAccessFileReader>&& file,
+                        uint64_t file_size,
+                        std::unique_ptr<TableReader>* table_reader,
+                        bool prefetch_index_and_filter) const override {
+    TableReaderOptions immortal_tro(tro);
+    immortal_tro.immortal = true;
+    return inner_->NewTableReader(ro, immortal_tro, std::move(file), file_size,
+                                  table_reader, prefetch_index_and_filter);
+  }
+  TableBuilder* NewTableBuilder(const TableBuilderOptions& tbo,
+                                WritableFileWriter* file) const override {
+    return inner_->NewTableBuilder(tbo, file);
+  }
+  std::unique_ptr<TableFactory> Clone() const override {
+    return std::make_unique<ImmortalTableFactory>(inner_->Clone());
+  }
+
+ private:
+  std::shared_ptr<TableFactory> inner_;
+};
+
+// Uncompressed persistent cache keeping about half of the blocks. Blocks
+// read back from it are heap-owned; the others keep coming from the file.
+class UncompressedPersistentCache : public PersistentCache {
+ public:
+  Status Insert(const Slice& key, const char* data, size_t size) override {
+    MutexLock l(&mu_);
+    if (std::hash<std::string>()(key.ToString()) % 2 == 0) {
+      data_[key.ToString()].assign(data, size);
+    }
+    return Status::OK();
+  }
+  Status Lookup(const Slice& key, std::unique_ptr<char[]>* data,
+                size_t* size) override {
+    MutexLock l(&mu_);
+    auto it = data_.find(key.ToString());
+    if (it == data_.end()) {
+      return Status::NotFound();
+    }
+    data->reset(new char[it->second.size()]);
+    memcpy(data->get(), it->second.data(), it->second.size());
+    *size = it->second.size();
+    return Status::OK();
+  }
+  bool IsCompressed() override { return false; }
+  StatsType Stats() override { return StatsType(); }
+  std::string GetPrintableOptions() const override { return ""; }
+  uint64_t NewId() override { return next_id_++; }
+
+ private:
+  port::Mutex mu_;
+  std::map<std::string, std::string> data_;
+  std::atomic<uint64_t> next_id_{1};
+};
+
+// Shared setup of the PinnedDataIteratorImmortalMmap* tests.
+constexpr int kImmortalKeys = 3000;
+constexpr int kImmortalKeysPerFile = 100;
+constexpr int kImmortalSeeks = 2000;
+constexpr int kImmortalRangeDelBegin = 1500;
+constexpr int kImmortalRangeDelEnd = 1560;
+
+// Counts how LevelIterator disposes of the file iterators it leaves and how
+// many data blocks BlockBasedTableIterator delegates to the
+// PinnedIteratorsManager.
+struct PinCounters {
+  std::atomic<int> pinned_file_iters{0};
+  std::atomic<int> dropped_file_iters{0};
+  std::atomic<int> delegated_blocks{0};
+  // Dropped iterators must never hold a cleanup (table cache handle).
+  std::atomic<int> dropped_with_cleanups{0};
+
+  PinCounters() {
+    SyncPoint::GetInstance()->SetCallBack(
+        "LevelIterator::SetFileIterator:PinIterator",
+        [this](void*) { pinned_file_iters++; });
+    SyncPoint::GetInstance()->SetCallBack(
+        "LevelIterator::SetFileIterator:DeleteIterator", [this](void* arg) {
+          if (arg != nullptr) {
+            dropped_file_iters++;
+            if (static_cast<InternalIterator*>(arg)->HasCleanups()) {
+              dropped_with_cleanups++;
+            }
+          }
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "BlockBasedTableIterator::ResetDataIter:DelegateBlock",
+        [this](void*) { delegated_blocks++; });
+    SyncPoint::GetInstance()->EnableProcessing();
+  }
+  ~PinCounters() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  }
+  void Reset() {
+    pinned_file_iters = 0;
+    dropped_file_iters = 0;
+    delegated_blocks = 0;
+    dropped_with_cleanups = 0;
+  }
+};
+
+// Writes Key(0) .. Key(kImmortalKeys - 1) interleaved into L3, L2 and L1
+// (key i goes to level (i % 3) + 1), several files per level, calling
+// before_level(level) first, e.g. to reopen with other table options. One L1
+// file also holds a range tombstone (within its own key range, so the files
+// still move down without being compacted) that deletes keys of all three
+// levels. true_data receives the surviving keys.
+void WriteInterleavedLevels(DBTestBase* t, Random* rnd,
+                            const std::function<void(int level)>& before_level,
+                            std::map<std::string, std::string>* true_data) {
+  for (int level = 3; level >= 1; level--) {
+    before_level(level);
+    for (int i = level - 1; i < kImmortalKeys; i += 3) {
+      if (level == 1 && i == kImmortalRangeDelEnd) {
+        ASSERT_OK(t->db_->DeleteRange(WriteOptions(),
+                                      t->db_->DefaultColumnFamily(),
+                                      DBTestBase::Key(kImmortalRangeDelBegin),
+                                      DBTestBase::Key(kImmortalRangeDelEnd)));
+        true_data->erase(
+            true_data->lower_bound(DBTestBase::Key(kImmortalRangeDelBegin)),
+            true_data->lower_bound(DBTestBase::Key(kImmortalRangeDelEnd)));
+      }
+      std::string k = DBTestBase::Key(i);
+      std::string v = test::CompressibleString(rnd, 0.5, 100);
+      ASSERT_OK(t->Put(k, v));
+      (*true_data)[k] = v;
+      if ((i / 3) % kImmortalKeysPerFile == kImmortalKeysPerFile - 1) {
+        ASSERT_OK(t->Flush());
+      }
+    }
+    ASSERT_OK(t->Flush());
+    t->MoveFilesToLevel(level);
+  }
+  for (int level = 1; level <= 3; level++) {
+    ASSERT_GT(t->NumTableFilesAtLevel(level), 4);
+  }
+  ASSERT_EQ(kImmortalKeys - (kImmortalRangeDelEnd - kImmortalRangeDelBegin),
+            true_data->size());
+}
+
+// A key/value pair as the iterator returned it, plus copies to compare
+// against after the iterator moved on (and, under ASan, to detect slices
+// into freed memory). Unpinned keys live in DBIter's buffer and are not
+// saved; values are always pinned.
+struct SavedEntry {
+  Slice key, value;
+  std::string key_copy, value_copy;
+};
+
+// Checks the iterator's current entry against true_data and the expected
+// is-key-pinned property (nullptr: varies by block), then saves it.
+// is-value-pinned is only reported in the forward direction.
+void CheckAndSave(Iterator* iter,
+                  const std::map<std::string, std::string>& true_data,
+                  const char* expected_keys_pinned, bool forward,
+                  std::vector<SavedEntry>* saved) {
+  ASSERT_TRUE(iter->Valid());
+  std::string prop;
+  ASSERT_OK(iter->GetProperty("rocksdb.iterator.is-key-pinned", &prop));
+  if (expected_keys_pinned != nullptr) {
+    ASSERT_EQ(expected_keys_pinned, prop);
+  }
+  const bool key_pinned = prop == "1";
+  if (forward) {
+    ASSERT_OK(iter->GetProperty("rocksdb.iterator.is-value-pinned", &prop));
+    ASSERT_EQ("1", prop);
+  }
+  auto it = true_data.find(iter->key().ToString());
+  ASSERT_TRUE(it != true_data.end());
+  ASSERT_EQ(it->second, iter->value().ToString());
+  saved->push_back({key_pinned ? iter->key() : Slice(), iter->value(),
+                    key_pinned ? iter->key().ToString() : "",
+                    iter->value().ToString()});
+}
+
+// Random seeks with Next/Prev/Prev around each, then a full forward and a
+// full backward scan, saving every entry.
+void SeekAndScanAll(Iterator* iter, Random* rnd,
+                    const std::map<std::string, std::string>& true_data,
+                    const char* expected_keys_pinned,
+                    std::vector<SavedEntry>* saved) {
+  for (int i = 0; i < kImmortalSeeks; i++) {
+    // kImmortalKeys - 1 so that Next() stays valid.
+    iter->Seek(
+        DBTestBase::Key(static_cast<int>(rnd->Uniform(kImmortalKeys - 1))));
+    ASSERT_NO_FATAL_FAILURE(
+        CheckAndSave(iter, true_data, expected_keys_pinned, true, saved));
+    iter->Next();
+    ASSERT_NO_FATAL_FAILURE(
+        CheckAndSave(iter, true_data, expected_keys_pinned, true, saved));
+    iter->Prev();
+    iter->Prev();
+    if (iter->Valid()) {
+      ASSERT_NO_FATAL_FAILURE(
+          CheckAndSave(iter, true_data, expected_keys_pinned, false, saved));
+    }
+  }
+  size_t n = 0;
+  for (iter->SeekToFirst(); iter->Valid(); iter->Next(), n++) {
+    ASSERT_NO_FATAL_FAILURE(
+        CheckAndSave(iter, true_data, expected_keys_pinned, true, saved));
+  }
+  ASSERT_EQ(true_data.size(), n);
+  for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+    ASSERT_NO_FATAL_FAILURE(
+        CheckAndSave(iter, true_data, expected_keys_pinned, false, saved));
+  }
+  ASSERT_OK(iter->status());
+}
+
+void VerifySaved(const std::vector<SavedEntry>& saved) {
+  ASSERT_GT(saved.size(), 0u);
+  for (const SavedEntry& s : saved) {
+    ASSERT_EQ(s.key_copy, s.key.ToString());
+    ASSERT_EQ(s.value_copy, s.value.ToString());
+  }
+}
+}  // namespace
+
+// LevelIterator drops old file iterators instead of pinning them only for
+// immortal tables (ReadOnly with max_open_files=-1, or an immortal factory)
+// without table cache handles or first-key indexes, while positioned on no
+// block or on a block in the immortal source (mmap, uncompressed, no cache
+// handle). Owned blocks it left earlier (here: persistent cache hits, mixed
+// with mmap blocks in the same iterator) are delegated to the
+// PinnedIteratorsManager. Every other setup must keep pinning. Run under ASan
+// to check that saved slices stay valid.
+//
+// These tests use TEST_F(DBIteratorBaseTest) rather than the parameterized
+// DBIteratorTest fixture of their neighbours: the read_callback parameter is
+// irrelevant here and would only double an already heavy test's runtime.
+TEST_F(DBIteratorBaseTest, PinnedDataIteratorImmortalMmapNoPin) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_BYPASS("Test requires mmap reads");
+    return;
+  }
+  PinCounters counters;
+
+  // kPinNone: all dropped. kPinSome: pinned while on an owned block.
+  // kPinMost: most pinned, some dropped (e.g. exhausted ones). kPinAll: never
+  // dropped.
+  enum Pins { kPinNone, kPinSome, kPinMost, kPinAll };
+  struct Mode {
+    bool read_only, mmap, block_cache, persistent_cache, immortal_factory,
+        fill_cache;
+    int max_open_files;
+    Pins pins;
+    // Expected is-key-pinned, or nullptr if it varies by block.
+    const char* keys_pinned;
+  };
+  // {read_only, mmap, block_cache, persistent_cache, immortal_factory,
+  //  fill_cache, max_open_files, pins, keys_pinned}
+  const std::vector<Mode> kModes = {
+      // Immortal, mmap: dropped. The reader does not insert unowned (mmap,
+      // uncompressed) blocks into the block cache, so also with a cache.
+      {true, true, false, false, false, true, -1, kPinNone, "1"},
+      {true, true, true, false, false, true, -1, kPinNone, "1"},
+      {false, true, false, false, true, true, -1, kPinNone, "1"},
+      // fill_cache=false charges a placeholder for each block to the block
+      // cache through a cleanup on the block iterator; dropping the block
+      // releases it right away instead of keeping it until the iterator dies.
+      {true, true, true, false, false, false, -1, kPinNone, "1"},
+      // Immortal, mmap blocks mixed with owned persistent cache hits.
+      {true, true, false, true, false, true, -1, kPinSome, nullptr},
+      // Immortal, cached or heap-owned blocks.
+      {true, false, true, false, false, true, -1, kPinMost, "1"},
+      {true, false, false, false, false, true, -1, kPinMost, "0"},
+      // Not immortal: cached blocks pin through the handle; unowned mmap
+      // blocks are not pinned at all.
+      {false, false, true, false, false, true, -1, kPinAll, "1"},
+      {false, true, false, false, false, true, -1, kPinAll, "0"},
+      // Immortal with table cache handles (only files whose readers were
+      // preloaded into FileMetaData have none and are dropped).
+      {false, true, false, false, true, true, 20, kPinMost, "1"},
+  };
+  // Keys taken from index values: always pin.
+  const std::vector<Mode> kFirstKeyModes = {
+      {true, true, false, false, false, true, -1, kPinAll, "1"}};
+  for (bool first_key_index : {false, true}) {
+    Options options = CurrentOptions();
+    options.compression = kNoCompression;
+    options.disable_auto_compactions = true;
+    options.level_compaction_dynamic_level_bytes = false;
+    BlockBasedTableOptions table_options;
+    table_options.use_delta_encoding = false;
+    table_options.block_size = 1024;
+    if (first_key_index) {
+      table_options.index_type =
+          BlockBasedTableOptions::IndexType::kBinarySearchWithFirstKey;
+    }
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+
+    std::map<std::string, std::string> true_data;
+    Random rnd(301);
+    ASSERT_NO_FATAL_FAILURE(
+        WriteInterleavedLevels(this, &rnd, [](int /*level*/) {}, &true_data));
+
+    const std::vector<Mode>& modes = first_key_index ? kFirstKeyModes : kModes;
+    for (const Mode& mode : modes) {
+      SCOPED_TRACE(
+          "first_key_index=" + std::to_string(first_key_index) +
+          " read_only=" + std::to_string(mode.read_only) +
+          " mmap=" + std::to_string(mode.mmap) +
+          " block_cache=" + std::to_string(mode.block_cache) +
+          " persistent_cache=" + std::to_string(mode.persistent_cache) +
+          " immortal_factory=" + std::to_string(mode.immortal_factory) +
+          " fill_cache=" + std::to_string(mode.fill_cache) +
+          " max_open_files=" + std::to_string(mode.max_open_files));
+      options.allow_mmap_reads = mode.mmap;
+      options.max_open_files = mode.max_open_files;
+      std::shared_ptr<Cache> block_cache =
+          mode.block_cache ? NewLRUCache(32 << 20) : nullptr;
+      table_options.no_block_cache = !mode.block_cache;
+      table_options.block_cache = block_cache;
+      table_options.persistent_cache =
+          mode.persistent_cache
+              ? std::make_shared<UncompressedPersistentCache>()
+              : nullptr;
+      options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+      if (mode.immortal_factory) {
+        options.table_factory =
+            std::make_shared<ImmortalTableFactory>(options.table_factory);
+      }
+      if (mode.read_only) {
+        ASSERT_OK(ReadOnlyReopen(options));
+      } else {
+        Reopen(options);
+      }
+      counters.Reset();
+
+      ReadOptions ro;
+      ro.pin_data = true;
+      ro.fill_cache = mode.fill_cache;
+      std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+      std::vector<SavedEntry> saved;
+      ASSERT_NO_FATAL_FAILURE(SeekAndScanAll(iter.get(), &rnd, true_data,
+                                             mode.keys_pinned, &saved));
+#ifndef NDEBUG
+      ASSERT_EQ(0, counters.dropped_with_cleanups.load());
+#endif
+      if (!mode.fill_cache) {
+        // Placeholder charges of dropped blocks were released; only the
+        // blocks the live file iterators are on (one per level) may be
+        // charged, far below what pinning every block visited would cost.
+        ASSERT_NE(nullptr, block_cache);
+        ASSERT_LT(block_cache->GetUsage(), 16u << 10);
+      }
+      ASSERT_NO_FATAL_FAILURE(VerifySaved(saved));
+#ifndef NDEBUG
+      if (mode.pins == kPinAll || mode.pins == kPinMost) {
+        // Most seeks switch files at least once.
+        ASSERT_GT(counters.pinned_file_iters.load(), kImmortalSeeks / 2);
+        if (mode.pins == kPinAll) {
+          ASSERT_EQ(0, counters.dropped_file_iters.load());
+        } else {
+          ASSERT_GT(counters.dropped_file_iters.load(), 0);
+        }
+      } else if (mode.pins == kPinSome) {
+        // Owned blocks were delegated; iterators on an owned block were
+        // pinned, the others dropped.
+        ASSERT_GT(counters.delegated_blocks.load(), 0);
+        ASSERT_GT(counters.pinned_file_iters.load(), 0);
+        ASSERT_GT(counters.dropped_file_iters.load(), 0);
+      } else {
+        ASSERT_EQ(0, counters.pinned_file_iters.load());
+        ASSERT_EQ(0, counters.delegated_blocks.load());
+        ASSERT_GT(counters.dropped_file_iters.load(), kImmortalSeeks / 2);
+      }
+#endif
+    }
+  }
+}
+
+// The same column family with table options that changed between flushes:
+// L3 is plain (dropped), L2 has a first-key index (pinned), L1 has delta
+// encoding, a hash index and compression (its decompressed blocks are
+// heap-owned and delegated; keys are not pinned). Each file iterator is
+// judged by its own table's properties.
+TEST_F(DBIteratorBaseTest, PinnedDataIteratorImmortalMmapMixedTableOptions) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_BYPASS("Test requires mmap reads");
+    return;
+  }
+  PinCounters counters;
+
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.level_compaction_dynamic_level_bytes = false;
+  BlockBasedTableOptions table_options;
+  table_options.block_size = 1024;
+  table_options.no_block_cache = true;
+  DestroyAndReopen(options);
+
+  CompressionType l1_compression = kNoCompression;
+  for (CompressionType type : GetSupportedCompressions()) {
+    if (type != kNoCompression) {
+      l1_compression = type;
+      break;
+    }
+  }
+  std::map<std::string, std::string> true_data;
+  Random rnd(301);
+  ASSERT_NO_FATAL_FAILURE(WriteInterleavedLevels(
+      this, &rnd,
+      [&](int level) {
+        switch (level) {
+          case 3:
+            options.compression = kNoCompression;
+            table_options.use_delta_encoding = false;
+            break;
+          case 2:
+            table_options.index_type =
+                BlockBasedTableOptions::IndexType::kBinarySearchWithFirstKey;
+            break;
+          case 1:
+            options.compression = l1_compression;
+            table_options.index_type =
+                BlockBasedTableOptions::IndexType::kBinarySearch;
+            table_options.use_delta_encoding = true;
+            table_options.data_block_index_type =
+                BlockBasedTableOptions::kDataBlockBinaryAndHash;
+            break;
+        }
+        options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+        Reopen(options);
+      },
+      &true_data));
+
+  options.allow_mmap_reads = true;
+  options.max_open_files = -1;
+  ASSERT_OK(ReadOnlyReopen(options));
+  counters.Reset();
+
+  ReadOptions ro;
+  ro.pin_data = true;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+  std::vector<SavedEntry> saved;
+  ASSERT_NO_FATAL_FAILURE(SeekAndScanAll(iter.get(), &rnd, true_data,
+                                         /*expected_keys_pinned=*/nullptr,
+                                         &saved));
+#ifndef NDEBUG
+  ASSERT_EQ(0, counters.dropped_with_cleanups.load());
+  ASSERT_GT(counters.pinned_file_iters.load(), 0);
+  ASSERT_GT(counters.dropped_file_iters.load(), 0);
+  if (l1_compression != kNoCompression) {
+    ASSERT_GT(counters.delegated_blocks.load(), 0);
+  }
+#endif
+  ASSERT_NO_FATAL_FAILURE(VerifySaved(saved));
+}
+
+// A MultiScan iterator owns the ReadSet its blocks were read into, so it is
+// pinned like before even over an immortal mmap table.
+TEST_F(DBIteratorBaseTest, PinnedDataIteratorImmortalMmapMultiScan) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_BYPASS("Test requires mmap reads");
+    return;
+  }
+  PinCounters counters;
+
+  Options options = CurrentOptions();
+  options.compression = kNoCompression;
+  options.disable_auto_compactions = true;
+  options.level_compaction_dynamic_level_bytes = false;
+  BlockBasedTableOptions table_options;
+  table_options.use_delta_encoding = false;
+  table_options.block_size = 1024;
+  table_options.no_block_cache = true;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  DestroyAndReopen(options);
+
+  std::map<std::string, std::string> true_data;
+  Random rnd(301);
+  ASSERT_NO_FATAL_FAILURE(
+      WriteInterleavedLevels(this, &rnd, [](int /*level*/) {}, &true_data));
+
+  options.allow_mmap_reads = true;
+  options.max_open_files = -1;
+  options.statistics = CreateDBStatistics();
+  ASSERT_OK(ReadOnlyReopen(options));
+  counters.Reset();
+
+  // Disjoint ranges, each spanning several files of every level; the second
+  // one covers the range tombstone. MultiScanArgs keeps Slices of the bounds.
+  const std::vector<std::pair<std::string, std::string>> kRanges = {
+      {Key(10), Key(400)}, {Key(1450), Key(1700)}, {Key(2200), Key(2990)}};
+  MultiScanArgs scan_opts(BytewiseComparator());
+  for (const auto& range : kRanges) {
+    scan_opts.insert(range.first, range.second);
+  }
+  ReadOptions ro;
+  ro.pin_data = true;
+  // A prepared iterator expects the upper bound to follow the ranges.
+  Slice upper_bound;
+  ro.iterate_upper_bound = &upper_bound;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+  iter->Prepare(scan_opts);
+  ASSERT_OK(iter->status());
+  std::vector<SavedEntry> saved;
+  for (const auto& range : kRanges) {
+    const std::string& limit = range.second;
+    upper_bound = limit;
+    auto expected = true_data.lower_bound(range.first);
+    for (iter->Seek(range.first); iter->Valid(); iter->Next(), ++expected) {
+      ASSERT_LT(iter->key().compare(limit), 0);
+      ASSERT_TRUE(expected != true_data.end());
+      ASSERT_EQ(expected->first, iter->key().ToString());
+      ASSERT_NO_FATAL_FAILURE(CheckAndSave(iter.get(), true_data,
+                                           /*expected_keys_pinned=*/nullptr,
+                                           /*forward=*/true, &saved));
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_TRUE(expected == true_data.end() || expected->first >= limit);
+  }
+  // LevelIterator prepares its file iterators as it opens them.
+  ASSERT_GT(options.statistics->getTickerCount(MULTISCAN_PREPARE_CALLS), 0u);
+  ASSERT_EQ(0u, options.statistics->getTickerCount(MULTISCAN_PREPARE_ERRORS));
+#ifndef NDEBUG
+  ASSERT_EQ(0, counters.dropped_with_cleanups.load());
+  // Every file iterator the scan left was prepared and is pinned.
+  ASSERT_GT(counters.pinned_file_iters.load(), 0);
+  ASSERT_EQ(0, counters.dropped_file_iters.load());
+#endif
+  ASSERT_NO_FATAL_FAILURE(VerifySaved(saved));
+}
+
+// An immortal mmap table whose data-block keys are delta encoded: the values
+// still point into the mapping (so the file iterators are dropped), but keys
+// that are not at a restart point are reconstructed into the DBIter's buffer
+// and are not pinned. Checks that dropping the iterators while pinning leaves
+// both the saved values (pinned, in the mapping) and keys (copied out) valid.
+TEST_F(DBIteratorBaseTest, PinnedDataIteratorImmortalMmapDeltaEncodedKeys) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_BYPASS("Test requires mmap reads");
+    return;
+  }
+  PinCounters counters;
+
+  Options options = CurrentOptions();
+  options.compression = kNoCompression;
+  options.disable_auto_compactions = true;
+  options.level_compaction_dynamic_level_bytes = false;
+  BlockBasedTableOptions table_options;
+  table_options.use_delta_encoding = true;
+  table_options.index_type = BlockBasedTableOptions::IndexType::kBinarySearch;
+  table_options.block_size = 1024;
+  table_options.no_block_cache = true;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  DestroyAndReopen(options);
+
+  std::map<std::string, std::string> true_data;
+  Random rnd(301);
+  ASSERT_NO_FATAL_FAILURE(
+      WriteInterleavedLevels(this, &rnd, [](int /*level*/) {}, &true_data));
+
+  options.allow_mmap_reads = true;
+  options.max_open_files = -1;
+  ASSERT_OK(ReadOnlyReopen(options));
+  counters.Reset();
+
+  ReadOptions ro;
+  ro.pin_data = true;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+  std::vector<SavedEntry> saved;
+  // is-key-pinned varies: restart-point keys are stored in full (pinned),
+  // delta-encoded keys are not.
+  ASSERT_NO_FATAL_FAILURE(SeekAndScanAll(iter.get(), &rnd, true_data,
+                                         /*expected_keys_pinned=*/nullptr,
+                                         &saved));
+#ifndef NDEBUG
+  ASSERT_EQ(0, counters.dropped_with_cleanups.load());
+  ASSERT_GT(counters.dropped_file_iters.load(), 0);
+#endif
+  ASSERT_NO_FATAL_FAILURE(VerifySaved(saved));
+}
+#endif  // !defined(ROCKSDB_VALGRIND_RUN) || defined(ROCKSDB_FULL_VALGRIND_RUN)
+
 TEST_P(DBIteratorTest, PinnedDataIteratorMergeOperator) {
   Options options = CurrentOptions();
   BlockBasedTableOptions table_options;
@@ -2725,6 +3805,7 @@ TEST_P(DBIteratorTest, IteratorWithLocalStatistics) {
     total_bytes += bytes;
   };
 
+  threads.reserve(10 + 15);
   for (int i = 0; i < 10; i++) {
     threads.emplace_back(reader_func_next);
   }
@@ -3828,6 +4909,71 @@ INSTANTIATE_TEST_CASE_P(DBIteratorTestInstance, DBIteratorTest,
 // Tests how DBIter work with ReadCallback
 class DBIteratorWithReadCallbackTest : public DBIteratorTest {};
 
+#ifdef OS_LINUX
+TEST_F(DBIteratorWithReadCallbackTest,
+       PrevReseekVisibilityScanChecksQueryAbort) {
+  class TestReadCallback : public ReadCallback {
+   public:
+    explicit TestReadCallback(SequenceNumber max_visible_seq)
+        : ReadCallback(max_visible_seq) {}
+
+    bool IsVisibleFullCheck(SequenceNumber seq) override {
+      return seq <= max_visible_seq_;
+    }
+  };
+
+  Options options = CurrentOptions();
+  options.max_sequential_skip_in_iterations = 2;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("a", "va"));
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_OK(Put("b", "visible"));
+  }
+  ASSERT_OK(Put("c", "vc"));
+  TestReadCallback callback(db_->GetLatestSequenceNumber());
+  ASSERT_OK(Put("b", "hidden"));
+
+  auto* cfh = static_cast_with_check<ColumnFamilyHandleImpl>(
+      db_->DefaultColumnFamily());
+  auto* cfd = cfh->cfd();
+  DBImpl* db_impl = dbfull();
+  SuperVersion* super_version = cfd->GetReferencedSuperVersion(db_impl);
+  std::unique_ptr<Iterator> iter(
+      db_impl->NewIteratorImpl(ReadOptions(), cfh, super_version,
+                               db_->GetLatestSequenceNumber(), &callback));
+  iter->Seek("c");
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_OK(iter->status());
+
+  {
+    ScopedQueryAbort abort(/*abort_after_check_count=*/0);
+    iter->Prev();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(iter->key(), "b");
+    // One check reaches "b", two trigger the reseek, one skips the invisible
+    // value, and two finish positioning before "b".
+    ASSERT_EQ(abort.check_count(), 6);
+  }
+
+  super_version = cfd->GetReferencedSuperVersion(db_impl);
+  iter.reset(db_impl->NewIteratorImpl(ReadOptions(), cfh, super_version,
+                                      db_->GetLatestSequenceNumber(),
+                                      &callback));
+  iter->Seek("c");
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_OK(iter->status());
+  {
+    ScopedQueryAbort abort(/*abort_after_check_count=*/4);
+    iter->Prev();
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_TRUE(iter->status().IsAborted());
+    ASSERT_EQ(abort.check_count(), 4);
+  }
+}
+#endif  // OS_LINUX
+
 TEST_F(DBIteratorWithReadCallbackTest, ReadCallback) {
   class TestReadCallback : public ReadCallback {
    public:
@@ -4027,7 +5173,7 @@ TEST_F(DBIteratorTest, IteratorRefreshReturnSV) {
 
 TEST_F(DBIteratorTest, ErrorWhenReadFile) {
   // This is to test a bug that is fixed in
-  // https://github.com/facebook/rocksdb/pull/11782.
+  // https://github.com/meta/rocksdb/pull/11782.
   //
   // Ingest error when reading from a file, and
   // see if Iterator handles it correctly.
@@ -4073,7 +5219,9 @@ TEST_F(DBIteratorTest, ErrorWhenReadFile) {
   db_->GetLiveFilesMetaData(&files);
   // Get file names for F1, F2 and F3.
   // These are file names, not full paths.
-  std::string f1, f2, f3;
+  std::string f1;
+  std::string f2;
+  std::string f3;
   for (auto& file_meta : files) {
     if (file_meta.level == 6) {
       f3 = file_meta.name;
@@ -5069,6 +6217,8 @@ TEST_P(DBMultiScanIteratorTest, FailureTest) {
   scan_options.insert(key_ranges[0], key_ranges[1]);
   scan_options.insert(key_ranges[2], key_ranges[3]);
   scan_options.max_prefetch_size = 4500;
+  scan_options.rolling_prefetch = true;
+  scan_options.rolling_prefetch_window_size = 4500;
   ColumnFamilyHandle* cfh = dbfull()->DefaultColumnFamily();
   std::unique_ptr<Iterator> iter(dbfull()->NewIterator(ro, cfh));
   ASSERT_NE(iter, nullptr);
@@ -5139,6 +6289,10 @@ TEST_P(DBMultiScanIteratorTest, OutOfL0FileRange) {
   ro.iterate_upper_bound = &ub;
   ro.fill_cache = GetParam();
   MultiScanArgs scan_options(BytewiseComparator());
+  scan_options.use_async_io = true;
+  scan_options.max_prefetch_size = 64 << 10;
+  scan_options.rolling_prefetch = true;
+  scan_options.rolling_prefetch_window_size = 128 << 10;
   scan_options.insert(key_ranges[0], key_ranges[1]);
   scan_options.insert(key_ranges[2], key_ranges[3]);
   ColumnFamilyHandle* cfh = dbfull()->DefaultColumnFamily();
@@ -5284,8 +6438,7 @@ TEST_P(DBMultiScanIteratorTest, FragmentedRangeTombstones) {
           if (kiter != kvs.end()) {
             kvs.erase(kiter);
           }
-          auto res =
-              kvs.emplace(std::make_pair(Key(i), rnd->RandomString(2 << 10)));
+          auto res = kvs.emplace(Key(i), rnd->RandomString(2 << 10));
           ASSERT_OK(writer->Put(res.first->first, res.first->second));
         }
         ASSERT_OK(writer->Finish());
@@ -5547,6 +6700,8 @@ TEST_P(DBMultiScanIteratorTest, ReversePrefetchAcrossMultipleRanges) {
   MultiScanArgs scan_options(BytewiseComparator());
   scan_options.use_async_io = false;
   scan_options.reverse = true;
+  scan_options.rolling_prefetch = true;
+  scan_options.rolling_prefetch_window_size = 64 << 10;
   scan_options.io_dispatcher = tracking_dispatcher;
   std::vector<std::string> key_ranges(
       {Key(100), Key(200), Key(500), Key(600), Key(800), Key(900)});
@@ -6465,6 +7620,9 @@ TEST_P(DBMultiScanIteratorTest, PrefetchStatsRecorded) {
 class ReadPathRangeTombstoneTest : public DBIteratorBaseTest,
                                    public ::testing::WithParamInterface<bool> {
  protected:
+  static constexpr char kRangeTombstoneListBuildSyncPoint[] =
+      "MemTable::NewRangeTombstoneIterator:BuildRangeTombstoneList";
+
   bool Forward() const { return GetParam(); }
 
   void SetUp() override {
@@ -6626,6 +7784,122 @@ TEST_P(ReadPathRangeTombstoneTest, BasicInsertion) {
     ASSERT_OK(Put("b", "b_new"));
     ASSERT_EQ(Get("b"), "b_new");
   }
+}
+
+TEST_P(ReadPathRangeTombstoneTest, ConversionCacheInvalidationThreshold) {
+  Options options = CurrentOptions();
+  options.min_tombstones_for_range_conversion = 2;
+  options.range_tombstone_conversion_cache_invalidation_threshold = 0;
+  DestroyAndReopen(options);
+  SetupTestData('a', 'j', {}, {"b", "c", "e", "f", "h", "i"});
+  auto* cfh = static_cast<ColumnFamilyHandleImpl*>(db_->DefaultColumnFamily());
+  auto* mem = cfh->cfd()->mem();
+
+  std::atomic<int> builds{0};
+  SyncPoint* sync_point = SyncPoint::GetInstance();
+  sync_point->SetCallBack(kRangeTombstoneListBuildSyncPoint,
+                          [&builds](void*) { ++builds; });
+  Defer clear_callback([sync_point] {
+    sync_point->ClearCallBack(kRangeTombstoneListBuildSyncPoint);
+  });
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), cfh, "k", "l"));
+  ASSERT_EQ(Get("a"), "va");
+  ASSERT_EQ(builds.exchange(0), 1);
+
+  ASSERT_OK(db_->SetOptions(
+      {{"range_tombstone_conversion_cache_invalidation_threshold", "1"}}));
+  ASSERT_EQ(mem, cfh->cfd()->mem());
+
+  // Take both snapshots before converting, with a write outside the deleted
+  // ranges so both scans see the same runs at different sequence numbers.
+  ManagedSnapshot older_snapshot(db_.get());
+  ASSERT_OK(Put("a", "va"));
+  ManagedSnapshot newer_snapshot(db_.get());
+  ReadOptions older_read_options;
+  older_read_options.snapshot = older_snapshot.snapshot();
+  ReadOptions newer_read_options;
+  newer_read_options.snapshot = newer_snapshot.snapshot();
+  ASSERT_LT(older_read_options.snapshot->GetSequenceNumber(),
+            newer_read_options.snapshot->GetSequenceNumber());
+
+  VerifyIteration({"a", "d", "g", "j"}, older_read_options);
+  ASSERT_EQ(mem->NumRangeDeletion(), 4u);
+  ASSERT_EQ(Get("a"), "va");
+  ASSERT_EQ(builds.load(), 0);
+
+  // A second scan at the same sequence should not allocate duplicate entries.
+  const size_t memory_usage = mem->ApproximateMemoryUsage();
+  VerifyIteration({"a", "d", "g", "j"}, older_read_options);
+  EXPECT_EQ(mem->ApproximateMemoryUsage(), memory_usage);
+
+  attempted_insert_ranges_.clear();
+  VerifyIteration({"a", "d", "g", "j"}, newer_read_options);
+  ASSERT_EQ(attempted_insert_ranges_.size(), 3u);
+  ASSERT_EQ(mem->NumRangeDeletion(), 4u);
+  ASSERT_EQ(builds.load(), 0);
+
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), cfh, "d", "e"));
+  VerifyIteration({"a", "g", "j"});
+  ASSERT_EQ(builds.load(), 1);
+}
+
+TEST_P(ReadPathRangeTombstoneTest,
+       ConversionCacheInvalidationThresholdDuringMemtableSwitch) {
+  Options options = CurrentOptions();
+  options.min_tombstones_for_range_conversion = 2;
+  options.range_tombstone_conversion_cache_invalidation_threshold = 0;
+  DestroyAndReopen(options);
+
+  auto* sync_point = SyncPoint::GetInstance();
+  sync_point->SetCallBack("DBImpl::SwitchMemtable:AfterCreateWAL", [&](void*) {
+    ASSERT_OK(db_->SetOptions(
+        {{"range_tombstone_conversion_cache_invalidation_threshold", "1"}}));
+  });
+  SetupTestData('a', 'd', {}, {"b", "c"});
+  sync_point->ClearCallBack("DBImpl::SwitchMemtable:AfterCreateWAL");
+  ASSERT_EQ(
+      db_->GetOptions().range_tombstone_conversion_cache_invalidation_threshold,
+      1u);
+
+  std::atomic<int> builds{0};
+  sync_point->SetCallBack(kRangeTombstoneListBuildSyncPoint,
+                          [&builds](void*) { ++builds; });
+  Defer clear_callback([sync_point] {
+    sync_point->ClearCallBack(kRangeTombstoneListBuildSyncPoint);
+  });
+
+  auto* cfh = static_cast<ColumnFamilyHandleImpl*>(db_->DefaultColumnFamily());
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), cfh, "e", "f"));
+  ASSERT_EQ(Get("a"), "va");
+  ASSERT_EQ(builds.exchange(0), 1);
+  VerifyIteration({"a", "d"});
+  ASSERT_EQ(cfh->cfd()->mem()->NumRangeDeletion(), 2u);
+  ASSERT_EQ(Get("a"), "va");
+  ASSERT_EQ(builds.load(), 0);
+}
+
+TEST_P(ReadPathRangeTombstoneTest, BoundedCompactionOverlapsConvertedRange) {
+  Options options = CurrentOptions();
+  options.min_tombstones_for_range_conversion = 2;
+  options.range_tombstone_conversion_cache_invalidation_threshold = 1;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  SetupTestData('a', 'd', {}, {"b", "c"});
+  auto* cfh = static_cast<ColumnFamilyHandleImpl*>(db_->DefaultColumnFamily());
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), cfh, "k", "l"));
+  ASSERT_EQ(Get("a"), "va");
+  VerifyIteration({"a", "d"});
+  ASSERT_EQ(cfh->cfd()->mem()->NumRangeDeletion(), 2u);
+
+  // Only the converted range overlaps these bounds between the point deletes.
+  const Slice begin("bb");
+  const Slice end("bc");
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), &begin, &end));
+  uint64_t active_entries = 0;
+  ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kNumEntriesActiveMemTable,
+                                  &active_entries));
+  ASSERT_EQ(active_entries, 0u);
+  VerifyIteration({"a", "d"});
 }
 
 TEST_P(ReadPathRangeTombstoneTest, NonContiguous) {
@@ -6825,13 +8099,16 @@ TEST_P(ReadPathRangeTombstoneTest, DirectionChange) {
     ASSERT_OK(iter->status());
   }
 
-  ASSERT_EQ(attempted_insert_ranges_.size(), 2);
+  // Reversing direction revisits the last run. The memtable rejects the retry.
+  ASSERT_EQ(attempted_insert_ranges_.size(), 3);
   if (forward_first) {
     AssertRange(0, "c", "h");
     AssertRange(1, "j", "o");
+    AssertRange(2, "j", "o");
   } else {
     AssertRange(0, "j", "o");
     AssertRange(1, "c", "h");
+    AssertRange(2, "c", "h");
   }
 
   ASSERT_EQ(
@@ -7167,10 +8444,10 @@ TEST_P(ReadPathRangeTombstoneTest,
 
 TEST_P(ReadPathRangeTombstoneTest, PrefixFilterOutOfDomainSeek) {
   // With an out-of-domain seek target, prefix_same_as_start cannot establish
-  // a seek-prefix bound. The iterator therefore behaves like an unrestricted
-  // scan while still avoiding Transform() on the short seek target, so the
-  // valid run [bbbb, bbdd) should be converted even though it spans multiple
-  // distinct prefixes.
+  // a seek-prefix bound. The iterator scans past the seek prefix while the
+  // child iterators still use prefix seek, which can skip live keys, so the
+  // run [bbbb, bbdd) must not be converted. The scan must still avoid
+  // Transform() on the short seek target.
   Options options = CurrentOptions();
   options.min_tombstones_for_range_conversion = 2;
   options.statistics = CreateDBStatistics();
@@ -7210,8 +8487,7 @@ TEST_P(ReadPathRangeTombstoneTest, PrefixFilterOutOfDomainSeek) {
     }
   }
   ASSERT_OK(it->status());
-  ASSERT_EQ(attempted_insert_ranges_.size(), 1u);
-  AssertRange(0, "bbbb", "bbdd");
+  ASSERT_TRUE(attempted_insert_ranges_.empty());
 }
 
 TEST_P(ReadPathRangeTombstoneTest, TableFilterNotAllowed) {
@@ -7356,8 +8632,9 @@ TEST_P(ReadPathRangeTombstoneTest, NoInsertionOnBlockCacheTierIncomplete) {
     ASSERT_TRUE(iter->status().IsIncomplete());
   }
 
-  // No range tombstone should have been inserted despite meeting threshold,
-  // because the iterator terminated with Incomplete (cache miss).
+  // No range tombstone should have been inserted despite meeting threshold:
+  // conversion is disabled for kBlockCacheTier, and the iterator terminated
+  // with Incomplete (cache miss).
   ASSERT_EQ(attempted_insert_ranges_.size(), 0);
   ASSERT_EQ(
       options.statistics->getTickerCount(READ_PATH_RANGE_TOMBSTONES_INSERTED),
@@ -7371,7 +8648,156 @@ TEST_P(ReadPathRangeTombstoneTest, NoInsertionOnBlockCacheTierIncomplete) {
   }
 }
 
-TEST_P(ReadPathRangeTombstoneTest, SkipInsertionWhenCoveredByExistingRange) {
+TEST_P(ReadPathRangeTombstoneTest, NoInsertionFromMemtableTierIterator) {
+  Options options = CurrentOptions();
+  options.min_tombstones_for_range_conversion = 2;
+  options.statistics = CreateDBStatistics();
+  DestroyAndReopen(options);
+
+  // "c" is live and only exists in an SST file, which a kMemtableTier
+  // iterator does not read.
+  ASSERT_OK(Put("c", "vc"));
+  ASSERT_OK(Flush());
+
+  ASSERT_OK(Put("a", "va"));
+  ASSERT_OK(Delete("b"));
+  ASSERT_OK(Delete("d"));
+  ASSERT_OK(Put("e", "ve"));
+
+  {
+    ReadOptions ro;
+    ro.read_tier = kMemtableTier;
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+    std::vector<std::string> seen;
+    if (Forward()) {
+      for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+        seen.push_back(iter->key().ToString());
+      }
+    } else {
+      for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+        seen.insert(seen.begin(), iter->key().ToString());
+      }
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(seen, std::vector<std::string>({"a", "e"}));
+  }
+
+  ASSERT_EQ(Get("c"), "vc");
+  ASSERT_EQ(attempted_insert_ranges_.size(), 0);
+  ASSERT_EQ(
+      options.statistics->getTickerCount(READ_PATH_RANGE_TOMBSTONES_INSERTED),
+      0);
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_EQ(Get("c"), "vc");
+}
+
+TEST_P(ReadPathRangeTombstoneTest, PartialTierReadsAfterConversion) {
+  Options options = CurrentOptions();
+  options.statistics = CreateDBStatistics();
+  BlockBasedTableOptions table_options;
+  table_options.flush_block_policy_factory =
+      std::make_shared<FlushBlockEveryKeyPolicyFactory>();
+  std::shared_ptr<Cache> block_cache = NewLRUCache(1 << 20);
+  table_options.block_cache = block_cache;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  // Conversion starts disabled so the reads recorded before it do not insert.
+  DestroyAndReopen(options);
+
+  for (char c = 'a'; c <= 'h'; c++) {
+    ASSERT_OK(Put(std::string(1, c), std::string("v") + c));
+  }
+  ASSERT_OK(Flush());
+  ASSERT_OK(Delete("b"));
+  ASSERT_OK(Delete("c"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("a", "va2"));
+  ASSERT_OK(Delete("d"));
+  ASSERT_OK(Put("e", "ve2"));
+  ASSERT_OK(Delete("e"));
+
+  auto scan = [&](ReadTier tier) {
+    ReadOptions ro;
+    ro.read_tier = tier;
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+    std::vector<std::string> out;
+    if (Forward()) {
+      for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+        out.push_back(iter->key().ToString() + "=" + iter->value().ToString());
+      }
+    } else {
+      for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+        out.insert(out.begin(),
+                   iter->key().ToString() + "=" + iter->value().ToString());
+      }
+    }
+    out.push_back(iter->status().ToString());
+    return out;
+  };
+  // kMemtableTier only affects iterators, so point reads compare
+  // kBlockCacheTier with kReadAllTier.
+  auto gets = [&](ReadTier tier) {
+    ReadOptions ro;
+    ro.read_tier = tier;
+    std::vector<std::string> out;
+    for (char c = 'a'; c <= 'h'; c++) {
+      std::string value;
+      Status s = db_->Get(ro, std::string(1, c), &value);
+      out.push_back(std::string(1, c) + ":" + (s.ok() ? value : s.ToString()));
+    }
+    return out;
+  };
+
+  const auto cold_cache_scan_before = scan(kBlockCacheTier);
+  const auto cold_cache_gets_before = gets(kBlockCacheTier);
+  const std::string incomplete =
+      Status::Incomplete("no blocking io").ToString();
+  ASSERT_EQ(cold_cache_scan_before.back(), incomplete);
+  ASSERT_EQ(cold_cache_gets_before[1], "b:" + incomplete);
+  ASSERT_EQ(cold_cache_gets_before[2], "c:" + incomplete);
+
+  // A full scan with conversion disabled reads every block into the cache.
+  const std::vector<std::string> full_view = {"a=va2", "f=vf", "g=vg", "h=vh",
+                                              "OK"};
+  ASSERT_EQ(scan(kReadAllTier), full_view);
+  ASSERT_EQ(attempted_insert_ranges_.size(), 0);
+
+  const auto mem_scan_before = scan(kMemtableTier);
+  ASSERT_EQ(mem_scan_before, std::vector<std::string>({"a=va2", "OK"}));
+  const auto warm_cache_scan_before = scan(kBlockCacheTier);
+  ASSERT_EQ(warm_cache_scan_before, full_view);
+  const auto warm_cache_gets_before = gets(kBlockCacheTier);
+  const auto full_gets = gets(kReadAllTier);
+  ASSERT_EQ(warm_cache_gets_before, full_gets);
+
+  ASSERT_OK(db_->SetOptions({{"min_tombstones_for_range_conversion", "2"}}));
+  // A complete kBlockCacheTier scan does not convert. Only kReadAllTier does.
+  ASSERT_EQ(scan(kBlockCacheTier), warm_cache_scan_before);
+  ASSERT_EQ(attempted_insert_ranges_.size(), 0);
+  ASSERT_EQ(scan(kReadAllTier), full_view);
+  ASSERT_EQ(attempted_insert_ranges_.size(), 1);
+  AssertRange(0, "b", "f");
+  ASSERT_EQ(
+      options.statistics->getTickerCount(READ_PATH_RANGE_TOMBSTONES_INSERTED),
+      1);
+
+  ASSERT_EQ(scan(kMemtableTier), mem_scan_before);
+  ASSERT_EQ(scan(kBlockCacheTier), warm_cache_scan_before);
+  ASSERT_EQ(gets(kBlockCacheTier), warm_cache_gets_before);
+
+  // With a cold cache, Gets of the covered keys "b" and "c" now stop at the
+  // memtable range tombstone and return the full-tier NotFound instead of
+  // Incomplete. No read returns a different value.
+  block_cache->EraseUnRefEntries();
+  ASSERT_EQ(scan(kBlockCacheTier), cold_cache_scan_before);
+  auto expected_cold_cache_gets = cold_cache_gets_before;
+  expected_cold_cache_gets[1] = full_gets[1];
+  expected_cold_cache_gets[2] = full_gets[2];
+  ASSERT_EQ(gets(kBlockCacheTier), expected_cold_cache_gets);
+}
+
+TEST_P(ReadPathRangeTombstoneTest,
+       SkipInsertionWhenCoveredByOlderSameStartRange) {
   Options options = CurrentOptions();
   options.min_tombstones_for_range_conversion = 4;
   options.statistics = CreateDBStatistics();
@@ -7382,8 +8808,11 @@ TEST_P(ReadPathRangeTombstoneTest, SkipInsertionWhenCoveredByExistingRange) {
   }
   ASSERT_OK(Flush());
 
+  // The newest same-start tombstone only covers part of the conversion.
   ASSERT_OK(
-      db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "c", "h"));
+      db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "d", "h"));
+  ASSERT_OK(
+      db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "d", "f"));
 
   for (char c = 'd'; c <= 'g'; c++) {
     ASSERT_OK(Delete(std::string(1, c)));
@@ -8066,6 +9495,422 @@ TEST_P(ReadPathRangeTombstoneTest,
   db_->ReleaseSnapshot(snap);
 }
 
+// An ingested file that gets no new sequence number is invisible to an
+// iterator created before the ingestion. That iterator must not convert the
+// deleted keys around the file into a range tombstone that covers it.
+TEST_P(ReadPathRangeTombstoneTest, IngestedFileSurvivesOlderIterator) {
+  enum class IngestMode { kSeqnoZero, kIngestBehind, kDbGenerated };
+  for (IngestMode mode : {IngestMode::kSeqnoZero, IngestMode::kIngestBehind,
+                          IngestMode::kDbGenerated}) {
+    SCOPED_TRACE("ingest mode " + std::to_string(static_cast<int>(mode)));
+    Options options = CurrentOptions();
+    options.min_tombstones_for_range_conversion = 2;
+    options.disable_auto_compactions = true;
+    options.cf_allow_ingest_behind = mode == IngestMode::kIngestBehind;
+    DestroyAndReopen(options);
+
+    std::string file = dbname_ + "/ingest_c.sst";
+    SequenceNumber expected_file_seqno = 0;
+    if (mode == IngestMode::kDbGenerated) {
+      const std::string src_path = dbname_ + "_src";
+      ASSERT_OK(DestroyDB(src_path, options));
+      std::unique_ptr<DB> src;
+      ASSERT_OK(DB::Open(options, src_path, &src));
+      ASSERT_OK(src->Put(WriteOptions(), "c", "vc"));
+      ASSERT_OK(src->Flush(FlushOptions()));
+      std::vector<LiveFileMetaData> src_files;
+      src->GetLiveFilesMetaData(&src_files);
+      ASSERT_EQ(src_files.size(), 1);
+      expected_file_seqno = src_files[0].largest_seqno;
+      ASSERT_GT(expected_file_seqno, 0);
+      file = src_files[0].directory + "/" + src_files[0].relative_filename;
+      ASSERT_OK(src->Close());
+    } else {
+      SstFileWriter writer(EnvOptions(), options);
+      ASSERT_OK(writer.Open(file));
+      ASSERT_OK(writer.Put("c", "vc"));
+      ASSERT_OK(writer.Finish());
+    }
+
+    for (const char* key : {"a", "b", "d", "e", "f", "g"}) {
+      ASSERT_OK(Put(key, std::string("v") + key));
+    }
+    ASSERT_OK(Flush());
+    ASSERT_OK(Delete("b"));
+    ASSERT_OK(Delete("d"));
+    // The iterator sequence number must be above the DB-generated file's.
+    ASSERT_OK(Delete("f"));
+    ASSERT_GT(db_->GetLatestSequenceNumber(), expected_file_seqno);
+
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+
+    // "c" falls between the deleted keys and overlaps no key in the DB.
+    IngestExternalFileOptions ifo;
+    ifo.ingest_behind = mode == IngestMode::kIngestBehind;
+    ifo.allow_db_generated_files = mode == IngestMode::kDbGenerated;
+    ASSERT_OK(db_->IngestExternalFile({file}, ifo));
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    bool found = false;
+    for (const auto& f : files) {
+      if (f.smallestkey == "c") {
+        found = true;
+        ASSERT_EQ(f.level, options.num_levels - 1);
+        ASSERT_EQ(f.largest_seqno, expected_file_seqno);
+      }
+    }
+    ASSERT_TRUE(found);
+    ASSERT_EQ(Get("c"), "vc");
+
+    // The iterator predates the ingestion, so it sees b and d as one run of
+    // deleted keys.
+    attempted_insert_ranges_.clear();
+    if (Forward()) {
+      iter->SeekToFirst();
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ(iter->key(), "a");
+      iter->Next();
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ(iter->key(), "e");
+    } else {
+      iter->SeekToLast();
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ(iter->key(), "g");
+      iter->Prev();
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ(iter->key(), "e");
+      iter->Prev();
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ(iter->key(), "a");
+    }
+    ASSERT_OK(iter->status());
+    iter.reset();
+    ASSERT_EQ(attempted_insert_ranges_.size(), 1);
+    AssertRange(0, "b", "e");
+
+    EXPECT_EQ(Get("c"), "vc");
+    VerifyIteration({"a", "c", "e", "g"});
+    ASSERT_OK(Flush());
+    Reopen(options);
+    EXPECT_EQ(Get("c"), "vc");
+  }
+}
+
+// NewIterator() references the SuperVersion before it reads the sequence
+// number. An ingestion plus a write in between gives the iterator a sequence
+// number above the ingested files' while its SuperVersion lacks them. It must
+// not convert the deleted keys around those files into a range tombstone.
+TEST_P(ReadPathRangeTombstoneTest,
+       IngestedFileSurvivesIteratorWithOlderSuperVersion) {
+  for (bool new_seqno : {false, true}) {
+    SCOPED_TRACE(new_seqno ? "ingested with a new seqno"
+                           : "ingested with seqno zero");
+    Options options = CurrentOptions();
+    options.min_tombstones_for_range_conversion = 2;
+    options.disable_auto_compactions = true;
+    DestroyAndReopen(options);
+
+    for (const char* key : {"a", "b", "d", "e"}) {
+      ASSERT_OK(Put(key, std::string("v") + key));
+    }
+    ASSERT_OK(Flush());
+    ASSERT_OK(Delete("b"));
+    ASSERT_OK(Delete("d"));
+    // The memtable stays empty, so the ingestion does not switch it.
+    ASSERT_OK(Flush());
+
+    // "c" alone overlaps no key, so it gets seqno zero. Adding "b" overlaps
+    // the deleted "b" in L0, so the file gets a new seqno.
+    const std::string file = dbname_ + "/ingest.sst";
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(file));
+    if (new_seqno) {
+      ASSERT_OK(writer.Put("b", "vb2"));
+    }
+    ASSERT_OK(writer.Put("c", "vc"));
+    ASSERT_OK(writer.Finish());
+
+    SyncPoint::GetInstance()->LoadDependency(
+        {{"DBImpl::NewIterator:1",
+          "ReadPathRangeTombstoneTest::OlderSuperVersion:Ingest"},
+         {"ReadPathRangeTombstoneTest::OlderSuperVersion:Written",
+          "DBImpl::NewIterator:2"}});
+    std::unique_ptr<Iterator> iter;
+    port::Thread reader([&]() { iter.reset(db_->NewIterator(ReadOptions())); });
+    TEST_SYNC_POINT("ReadPathRangeTombstoneTest::OlderSuperVersion:Ingest");
+    ASSERT_OK(db_->IngestExternalFile({file}, IngestExternalFileOptions()));
+    ASSERT_OK(Put("z", "vz"));
+    TEST_SYNC_POINT("ReadPathRangeTombstoneTest::OlderSuperVersion:Written");
+    reader.join();
+    SyncPoint::GetInstance()->ClearTrace();
+    SyncPoint::GetInstance()->LoadDependency({});
+
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    bool found = false;
+    for (const auto& f : files) {
+      if (f.largestkey == "c") {
+        found = true;
+        ASSERT_EQ(f.largest_seqno > 0, new_seqno);
+      }
+    }
+    ASSERT_TRUE(found);
+
+    // The iterator reads past the write of "z" but not the ingested file.
+    attempted_insert_ranges_.clear();
+    std::vector<std::string> seen;
+    if (Forward()) {
+      for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+        seen.push_back(iter->key().ToString());
+      }
+    } else {
+      for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+        seen.insert(seen.begin(), iter->key().ToString());
+      }
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(seen, std::vector<std::string>({"a", "e", "z"}));
+    iter.reset();
+    ASSERT_EQ(attempted_insert_ranges_.size(), 1);
+    AssertRange(0, "b", "e");
+
+    EXPECT_EQ(Get("c"), "vc");
+    EXPECT_EQ(Get("b"), new_seqno ? "vb2" : "NOT_FOUND");
+    ASSERT_OK(Flush());
+    Reopen(options);
+    EXPECT_EQ(Get("c"), "vc");
+  }
+}
+
+// One IngestExternalFiles() call installs files in two column families. Each
+// column family's older iterator must refuse its conversion.
+TEST_P(ReadPathRangeTombstoneTest, AtomicIngestionSurvivesOlderIterators) {
+  Options options = CurrentOptions();
+  options.min_tombstones_for_range_conversion = 2;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"pikachu"}, options);
+  std::vector<std::string> files;
+  for (int cf = 0; cf < 2; cf++) {
+    files.push_back(dbname_ + "/ingest_c" + std::to_string(cf) + ".sst");
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(files.back()));
+    ASSERT_OK(writer.Put("c", "vc"));
+    ASSERT_OK(writer.Finish());
+    for (const char* key : {"a", "b", "d", "e"}) {
+      ASSERT_OK(Put(cf, key, std::string("v") + key));
+    }
+    ASSERT_OK(Flush(cf));
+    ASSERT_OK(Delete(cf, "b"));
+    ASSERT_OK(Delete(cf, "d"));
+  }
+  std::unique_ptr<Iterator> it0(db_->NewIterator(ReadOptions(), handles_[0]));
+  std::unique_ptr<Iterator> it1(db_->NewIterator(ReadOptions(), handles_[1]));
+  std::vector<IngestExternalFileArg> args(2);
+  for (int cf = 0; cf < 2; cf++) {
+    args[cf].column_family = handles_[cf];
+    args[cf].external_files = {files[cf]};
+  }
+  ASSERT_OK(db_->IngestExternalFiles(args));
+
+  attempted_insert_ranges_.clear();
+  for (auto* it : {it0.get(), it1.get()}) {
+    if (Forward()) {
+      for (it->SeekToFirst(); it->Valid(); it->Next()) {
+      }
+    } else {
+      for (it->SeekToLast(); it->Valid(); it->Prev()) {
+      }
+    }
+    ASSERT_OK(it->status());
+  }
+  it0.reset();
+  it1.reset();
+  EXPECT_EQ(attempted_insert_ranges_.size(), 2);
+  EXPECT_EQ(Get(0, "c"), "vc");
+  EXPECT_EQ(Get(1, "c"), "vc");
+}
+
+// An iterator created after an ingestion sees the ingested files, so the
+// barrier must still let it convert.
+TEST_P(ReadPathRangeTombstoneTest, IteratorCreatedAfterIngestionConverts) {
+  for (bool seqno_zero : {true, false}) {
+    SCOPED_TRACE(seqno_zero ? "ingested with seqno zero"
+                            : "ingested with a new seqno");
+    Options options = CurrentOptions();
+    options.min_tombstones_for_range_conversion = 2;
+    options.disable_auto_compactions = true;
+    options.statistics = CreateDBStatistics();
+    DestroyAndReopen(options);
+
+    // "x" alone overlaps no key, so it gets seqno zero. Adding "e" overlaps
+    // the flushed "e", so the file gets a new seqno.
+    const std::string file = dbname_ + "/ingest_x.sst";
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(file));
+    if (!seqno_zero) {
+      ASSERT_OK(writer.Put("e", "ve2"));
+    }
+    ASSERT_OK(writer.Put("x", "vx"));
+    ASSERT_OK(writer.Finish());
+    for (const char* key : {"a", "b", "c", "d", "e"}) {
+      ASSERT_OK(Put(key, std::string("v") + key));
+    }
+    ASSERT_OK(Flush());
+    ASSERT_OK(Delete("b"));
+    ASSERT_OK(Delete("c"));
+    ASSERT_OK(Delete("d"));
+    IngestExternalFileOptions ifo;
+    ifo.allow_blocking_flush = false;
+    ASSERT_OK(db_->IngestExternalFile({file}, ifo));
+
+    {
+      std::unique_ptr<Iterator> it(db_->NewIterator(ReadOptions()));
+      for (it->SeekToFirst(); it->Valid(); it->Next()) {
+      }
+      ASSERT_OK(it->status());
+    }
+    EXPECT_EQ(TestGetTickerCount(options, READ_PATH_RANGE_TOMBSTONES_INSERTED),
+              1);
+    VerifyIteration({"a", "e", "x"});
+    EXPECT_EQ(Get("e"), seqno_zero ? "ve" : "ve2");
+  }
+}
+
+TEST_P(ReadPathRangeTombstoneTest, IngestionReusesCacheWithoutConversion) {
+  Options options = CurrentOptions();
+  options.min_tombstones_for_range_conversion = 0;
+  options.range_tombstone_conversion_cache_invalidation_threshold = 1;
+  DestroyAndReopen(options);
+  ASSERT_OK(
+      db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "b", "d"));
+
+  const std::string file = dbname_ + "/ingest_c.sst";
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(file));
+  ASSERT_OK(writer.Put("c", "vc"));
+  ASSERT_OK(writer.Finish());
+
+  std::atomic<int> builds{0};
+  SyncPoint* sync_point = SyncPoint::GetInstance();
+  sync_point->SetCallBack(kRangeTombstoneListBuildSyncPoint,
+                          [&builds](void*) { ++builds; });
+  Defer clear_callback([sync_point] {
+    sync_point->ClearCallBack(kRangeTombstoneListBuildSyncPoint);
+  });
+  VerifyIteration({});
+  ASSERT_EQ(builds.exchange(0), 1);
+
+  IngestExternalFileOptions ifo;
+  ifo.allow_global_seqno = false;
+  ifo.allow_blocking_flush = false;
+  Status s = db_->IngestExternalFile({file}, ifo);
+  ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  ASSERT_EQ(builds.load(), 0);
+}
+
+// A conversion that runs before an ingestion leaves a range tombstone in the
+// memtable over the gap where the file lands. The ingestion must either fail
+// or make the file visible, whatever the ingestion options.
+TEST_P(ReadPathRangeTombstoneTest, IngestionAfterConversionIsNeverHidden) {
+  enum class IngestMode {
+    kNoGlobalSeqnoNoFlush,
+    kNoGlobalSeqno,
+    kGlobalSeqno,
+    kDbGenerated
+  };
+  for (IngestMode mode :
+       {IngestMode::kNoGlobalSeqnoNoFlush, IngestMode::kNoGlobalSeqno,
+        IngestMode::kGlobalSeqno, IngestMode::kDbGenerated}) {
+    SCOPED_TRACE("ingest mode " + std::to_string(static_cast<int>(mode)));
+    Options options = CurrentOptions();
+    options.min_tombstones_for_range_conversion = 2;
+    options.range_tombstone_conversion_cache_invalidation_threshold = 1;
+    options.disable_auto_compactions = true;
+    options.statistics = CreateDBStatistics();
+    DestroyAndReopen(options);
+
+    std::string file = dbname_ + "/ingest_c.sst";
+    if (mode == IngestMode::kDbGenerated) {
+      const std::string src_path = dbname_ + "_src";
+      ASSERT_OK(DestroyDB(src_path, options));
+      std::unique_ptr<DB> src;
+      ASSERT_OK(DB::Open(options, src_path, &src));
+      ASSERT_OK(src->Put(WriteOptions(), "c", "vc"));
+      ASSERT_OK(src->Flush(FlushOptions()));
+      std::vector<LiveFileMetaData> src_files;
+      src->GetLiveFilesMetaData(&src_files);
+      ASSERT_EQ(src_files.size(), 1);
+      file = src_files[0].directory + "/" + src_files[0].relative_filename;
+      ASSERT_OK(src->Close());
+    } else {
+      SstFileWriter writer(EnvOptions(), options);
+      ASSERT_OK(writer.Open(file));
+      ASSERT_OK(writer.Put("c", "vc"));
+      ASSERT_OK(writer.Finish());
+    }
+
+    for (const char* key : {"a", "b", "d", "e"}) {
+      ASSERT_OK(Put(key, std::string("v") + key));
+    }
+    ASSERT_OK(Flush());
+    ASSERT_OK(Delete("b"));
+    ASSERT_OK(Delete("d"));
+    ASSERT_OK(
+        db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "k", "l"));
+    ASSERT_EQ(Get("a"), "va");
+    attempted_insert_ranges_.clear();
+    VerifyIteration({"a", "e"});
+    ASSERT_EQ(TestGetTickerCount(options, READ_PATH_RANGE_TOMBSTONES_INSERTED),
+              1);
+    AssertRange(0, "b", "e");
+
+    auto* cfh =
+        static_cast<ColumnFamilyHandleImpl*>(db_->DefaultColumnFamily());
+    auto* mem = cfh->cfd()->mem();
+    auto covering_seq = [mem] {
+      std::unique_ptr<FragmentedRangeTombstoneIterator> ranges(
+          mem->NewRangeTombstoneIterator(ReadOptions(), kMaxSequenceNumber,
+                                         false /* immutable_memtable */));
+      return ranges->MaxCoveringTombstoneSeqnum("c");
+    };
+    ASSERT_EQ(covering_seq(), 0u);
+
+    IngestExternalFileOptions ifo;
+    ifo.allow_global_seqno = mode == IngestMode::kGlobalSeqno;
+    ifo.allow_blocking_flush = mode != IngestMode::kNoGlobalSeqnoNoFlush;
+    ifo.allow_db_generated_files = mode == IngestMode::kDbGenerated;
+    Status s = db_->IngestExternalFile({file}, ifo);
+    if (mode == IngestMode::kGlobalSeqno) {
+      ASSERT_OK(s);
+    } else {
+      ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+    }
+
+    if (mode == IngestMode::kNoGlobalSeqnoNoFlush) {
+      ASSERT_EQ(cfh->cfd()->mem(), mem);
+      ASSERT_GT(covering_seq(), 0u);
+
+      std::atomic<int> builds{0};
+      SyncPoint* sync_point = SyncPoint::GetInstance();
+      sync_point->SetCallBack(kRangeTombstoneListBuildSyncPoint,
+                              [&builds](void*) { ++builds; });
+      Status retry = db_->IngestExternalFile({file}, ifo);
+      sync_point->ClearCallBack(kRangeTombstoneListBuildSyncPoint);
+      ASSERT_TRUE(retry.IsInvalidArgument()) << retry.ToString();
+      ASSERT_EQ(builds.load(), 1);
+    }
+
+    const std::string expected_c = s.ok() ? "vc" : "NOT_FOUND";
+    EXPECT_EQ(Get("c"), expected_c);
+    VerifyIteration(s.ok() ? std::vector<std::string>{"a", "c", "e"}
+                           : std::vector<std::string>{"a", "e"});
+    ASSERT_OK(Flush());
+    Reopen(options);
+    EXPECT_EQ(Get("c"), expected_c);
+  }
+}
+
 // SeekForPrev uses the reverse path: PrevInternal -> FindValueForCurrentKey.
 // When a key has more versions than max_sequential_skip_in_iterations,
 // FindValueForCurrentKey delegates to FindValueForCurrentKeyUsingSeek which
@@ -8110,6 +9955,830 @@ TEST_P(DBIteratorTest, SeekForPrevKeyPinnedWithManyVersions) {
 
   ASSERT_OK(iter->GetProperty("rocksdb.iterator.is-key-pinned", &prop_value));
   ASSERT_EQ("1", prop_value);
+}
+
+TEST_F(DBIteratorTest, BoundedReverseScanMultiFileNoWalkBack) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.target_file_size_base = 1024;
+  options.statistics = CreateDBStatistics();
+  BlockBasedTableOptions table_options;
+  table_options.flush_block_policy_factory =
+      std::make_shared<FlushBlockEveryKeyPolicyFactory>();
+  table_options.block_cache = NewLRUCache(8 * 1024 * 1024);
+  table_options.cache_index_and_filter_blocks = true;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  Reopen(options);
+
+  // Create 20 non-overlapping SST files in L1 (keys k00_00 .. k19_19), with
+  // one key per data block so boundary pruning is exact.
+  for (int f = 0; f < 20; ++f) {
+    for (int k = 0; k < 20; ++k) {
+      char buf[16];
+      snprintf(buf, sizeof(buf), "k%02d_%02d", f, k);
+      ASSERT_OK(Put(buf, std::string(100, 'v')));
+    }
+    ASSERT_OK(Flush());
+  }
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_EQ(NumTableFilesAtLevel(1), 20);
+
+  auto data_accesses = [&]() {
+    return options.statistics->getTickerCount(BLOCK_CACHE_DATA_HIT) +
+           options.statistics->getTickerCount(BLOCK_CACHE_DATA_MISS);
+  };
+  auto index_accesses = [&]() {
+    return options.statistics->getTickerCount(BLOCK_CACHE_INDEX_HIT) +
+           options.statistics->getTickerCount(BLOCK_CACHE_INDEX_MISS);
+  };
+
+  // 1. Bounded reverse scan inside the last file ("k19_05" .. "k19_15"):
+  //    exact 11 data block accesses (parent: 12) and 1 index access (without
+  //    LevelIterator lower-bound stop: 20).
+  std::string lower = "k19_05";
+  Slice lower_slice(lower);
+  ReadOptions ro;
+  ro.iterate_lower_bound = &lower_slice;
+
+  ASSERT_OK(options.statistics->Reset());
+  {
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+    int count = 0;
+    for (iter->SeekForPrev("k19_15"); iter->Valid(); iter->Prev()) {
+      ASSERT_GE(iter->key().ToString(), lower);
+      ++count;
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(count, 11);
+  }
+  EXPECT_EQ(data_accesses(), 11U);
+  EXPECT_EQ(index_accesses(), 1U);
+
+  // 2. SeekForPrev strictly below iterate_lower_bound inside the last file:
+  //    0 data block accesses (parent: 1) and 1 index access (without
+  //    LevelIterator stop: 20).
+  ASSERT_OK(options.statistics->Reset());
+  {
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+    iter->SeekForPrev("k19_04");
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_OK(iter->status());
+  }
+  EXPECT_EQ(data_accesses(), 0U);
+  EXPECT_EQ(index_accesses(), 1U);
+
+  // 3. SeekToLast + Prev down to the first key of the last file ("k19_00"):
+  //    exact 20 data block accesses (parent: 21) and 1 index access (parent: 2,
+  //    without LevelIterator stop: 20).
+  std::string last_file_first = "k19_00";
+  Slice last_file_first_slice(last_file_first);
+  ro.iterate_lower_bound = &last_file_first_slice;
+  ASSERT_OK(options.statistics->Reset());
+  {
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+    int count = 0;
+    for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+      ASSERT_GE(iter->key().ToString(), last_file_first);
+      ++count;
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(count, 20);
+  }
+  EXPECT_EQ(data_accesses(), 20U);
+  EXPECT_EQ(index_accesses(), 1U);
+
+  // 4. SeekForPrev("k18_10") with lower="k19_05" -> LevelIterator::SeekForPrev
+  //    early-returns without opening any file (0 index accesses vs 1 without
+  //    the LevelIterator::SeekForPrev lower-bound check).
+  ro.iterate_lower_bound = &lower_slice;
+  ASSERT_OK(options.statistics->Reset());
+  {
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+    iter->SeekForPrev("k18_10");
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_OK(iter->status());
+  }
+  EXPECT_EQ(index_accesses(), 0U);
+
+  // 5. SeekToLast() with lower="k99" -> LevelIterator::SeekToLast early-returns
+  //    without opening any file (0 index accesses vs 1 without the
+  //    LevelIterator::SeekToLast lower-bound check).
+  std::string above_all = "k99";
+  Slice above_all_slice(above_all);
+  ro.iterate_lower_bound = &above_all_slice;
+  ASSERT_OK(options.statistics->Reset());
+  {
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+    iter->SeekToLast();
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_OK(iter->status());
+  }
+  EXPECT_EQ(index_accesses(), 0U);
+
+  // 6. BlockBasedTableIterator::SeekToLast() lower-bound check: two L0 files
+  //    ("a0".."a9" and "c0".."c9"), lower="b0" (strictly greater than the
+  //    shortened successor "b" of "a9"). SeekToLast() + Prev() must read only
+  //    the 10 data blocks of "c0".."c9" and skip "a0".."a9" (10 data accesses
+  //    vs 11 without the SeekToLast lower-bound check).
+  {
+    Options l0_opts = CurrentOptions();
+    l0_opts.disable_auto_compactions = true;
+    l0_opts.statistics = CreateDBStatistics();
+    BlockBasedTableOptions l0_topts;
+    l0_topts.flush_block_policy_factory =
+        std::make_shared<FlushBlockEveryKeyPolicyFactory>();
+    l0_topts.block_cache = NewLRUCache(8 * 1024 * 1024);
+    l0_topts.cache_index_and_filter_blocks = true;
+    l0_opts.table_factory.reset(NewBlockBasedTableFactory(l0_topts));
+    DestroyAndReopen(l0_opts);
+
+    for (int i = 0; i < 10; ++i) {
+      ASSERT_OK(Put("a" + std::to_string(i), "va"));
+    }
+    ASSERT_OK(Flush());
+    for (int i = 0; i < 10; ++i) {
+      ASSERT_OK(Put("c" + std::to_string(i), "vc"));
+    }
+    ASSERT_OK(Flush());
+    ASSERT_EQ(NumTableFilesAtLevel(0), 2);
+
+    std::string l0_lower = "b0";
+    Slice l0_lower_slice(l0_lower);
+    ReadOptions l0_ro;
+    l0_ro.iterate_lower_bound = &l0_lower_slice;
+    ASSERT_OK(l0_opts.statistics->Reset());
+    {
+      std::unique_ptr<Iterator> iter(db_->NewIterator(l0_ro));
+      int count = 0;
+      for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+        ASSERT_GE(iter->key().ToString(), l0_lower);
+        ++count;
+      }
+      ASSERT_OK(iter->status());
+      ASSERT_EQ(count, 10);
+    }
+    EXPECT_EQ(l0_opts.statistics->getTickerCount(BLOCK_CACHE_DATA_HIT) +
+                  l0_opts.statistics->getTickerCount(BLOCK_CACHE_DATA_MISS),
+              10U);
+  }
+}
+
+TEST_F(DBIteratorTest, BoundedScanFirstKeyPruning) {
+  auto data_accesses = [](const std::shared_ptr<Statistics>& stats) {
+    return stats->getTickerCount(BLOCK_CACHE_DATA_HIT) +
+           stats->getTickerCount(BLOCK_CACHE_DATA_MISS);
+  };
+
+  // 1. Gap SeekForPrev with kNoShortening so index separators equal block
+  //    last keys ("k00", "k10", "k20", "k30"). SeekForPrev("k15") lands on
+  //    block ["k20"] whose first key > "k15": must skip loading ["k20"] and
+  //    step directly to ["k10"] (then DBIter checks ["k00"] for older versions
+  //    of "k10": 2 data block accesses instead of 3 on parent).
+  {
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.statistics = CreateDBStatistics();
+    BlockBasedTableOptions table_options;
+    table_options.index_type =
+        BlockBasedTableOptions::kBinarySearchWithFirstKey;
+    table_options.index_shortening =
+        BlockBasedTableOptions::IndexShorteningMode::kNoShortening;
+    table_options.flush_block_policy_factory =
+        std::make_shared<FlushBlockEveryKeyPolicyFactory>();
+    table_options.block_cache = NewLRUCache(8 * 1024 * 1024);
+    table_options.cache_index_and_filter_blocks = true;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    Reopen(options);
+
+    ASSERT_OK(Put("k00", "v00"));
+    ASSERT_OK(Put("k10", "v10"));
+    ASSERT_OK(Put("k20", "v20"));
+    ASSERT_OK(Put("k30", "v30"));
+    ASSERT_OK(Flush());
+
+    ASSERT_OK(options.statistics->Reset());
+    {
+      std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+      iter->SeekForPrev("k15");
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ(iter->key().ToString(), "k10");
+      ASSERT_OK(iter->status());
+    }
+    EXPECT_EQ(data_accesses(options.statistics), 2U);
+
+    // 3. SstFileReader (allow_unprepared_value = false): bounded Seek("k15")
+    //    with iterate_upper_bound="k20" lands on block ["k20"] whose first key
+    //    >= upper_bound. Must skip loading ["k20"] (0 data accesses vs 1 on
+    //    parent).
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    ASSERT_EQ(files.size(), 1U);
+    SstFileReader sst_reader(options);
+    ASSERT_OK(sst_reader.Open(files[0].directory + files[0].name));
+    std::string upper = "k20";
+    Slice upper_slice(upper);
+    ReadOptions ro;
+    ro.iterate_upper_bound = &upper_slice;
+    ASSERT_OK(options.statistics->Reset());
+    {
+      std::unique_ptr<Iterator> iter(sst_reader.NewIterator(ro));
+      iter->Seek("k15");
+      ASSERT_FALSE(iter->Valid());
+      ASSERT_OK(iter->status());
+    }
+    EXPECT_EQ(data_accesses(options.statistics), 0U);
+
+    // 4. InternalIterator with allow_unprepared_value = true: Seek("k20"@max)
+    //    defers loading block ["k20"]; Prev() with lower="k20" must prune
+    //    block ["k10"] without loading any data block (0 data accesses vs 1
+    //    without the deferred-first-key Prev() lower-bound check).
+    {
+      std::string lower = "k20";
+      Slice lower_slice(lower);
+      ReadOptions iro;
+      iro.iterate_lower_bound = &lower_slice;
+      Arena arena;
+      ASSERT_OK(options.statistics->Reset());
+      ScopedArenaPtr<InternalIterator> iiter(dbfull()->NewInternalIterator(
+          iro, &arena, kMaxSequenceNumber, db_->DefaultColumnFamily(),
+          /*allow_unprepared_value=*/true));
+      std::string seek_ikey =
+          InternalKey("k20", kMaxSequenceNumber, kValueTypeForSeek)
+              .Encode()
+              .ToString();
+      iiter->Seek(seek_ikey);
+      ASSERT_TRUE(iiter->Valid());
+      iiter->Prev();
+      ASSERT_FALSE(iiter->Valid());
+      ASSERT_OK(iiter->status());
+      EXPECT_EQ(data_accesses(options.statistics), 0U);
+    }
+
+    // 5. Gap-skip strict '<' vs '<=' boundary on exact internal keys:
+    //    SeekForPrev() to each existing internal key must land on that key
+    //    (using '<=' would skip its own block).
+    {
+      Arena arena;
+      ReadOptions iro;
+      ScopedArenaPtr<InternalIterator> iiter(dbfull()->NewInternalIterator(
+          iro, &arena, kMaxSequenceNumber, db_->DefaultColumnFamily(),
+          /*allow_unprepared_value=*/false));
+      std::vector<std::string> exact_ikeys;
+      for (iiter->SeekToFirst(); iiter->Valid(); iiter->Next()) {
+        exact_ikeys.push_back(iiter->key().ToString());
+      }
+      ASSERT_OK(iiter->status());
+      ASSERT_EQ(exact_ikeys.size(), 4U);
+      for (const std::string& ik : exact_ikeys) {
+        iiter->SeekForPrev(ik);
+        ASSERT_TRUE(iiter->Valid()) << ik;
+        ASSERT_EQ(iiter->key().ToString(), ik);
+        ASSERT_OK(iiter->status());
+      }
+    }
+  }
+
+  // 2. Default kShortenSeparators: bounded Seek("k25") with
+  //    iterate_upper_bound="k20" lands on block ["k20"] with
+  //    target > first_key >= upper_bound (non-deferred path). Must skip loading
+  //    ["k20"] (0 data accesses instead of 1 on parent).
+  {
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.statistics = CreateDBStatistics();
+    BlockBasedTableOptions table_options;
+    table_options.index_type =
+        BlockBasedTableOptions::kBinarySearchWithFirstKey;
+    table_options.flush_block_policy_factory =
+        std::make_shared<FlushBlockEveryKeyPolicyFactory>();
+    table_options.block_cache = NewLRUCache(8 * 1024 * 1024);
+    table_options.cache_index_and_filter_blocks = true;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+
+    ASSERT_OK(Put("k00", "v00"));
+    ASSERT_OK(Put("k10", "v10"));
+    ASSERT_OK(Put("k20", "v20"));
+    ASSERT_OK(Put("k30", "v30"));
+    ASSERT_OK(Flush());
+
+    std::string upper = "k20";
+    Slice upper_slice(upper);
+    ReadOptions ro;
+    ro.iterate_upper_bound = &upper_slice;
+    ASSERT_OK(options.statistics->Reset());
+    {
+      std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+      iter->Seek("k25");
+      ASSERT_FALSE(iter->Valid());
+      ASSERT_OK(iter->status());
+    }
+    EXPECT_EQ(data_accesses(options.statistics), 0U);
+  }
+}
+
+TEST_F(DBIteratorTest, BoundedReverseScanBlockCacheTier) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.target_file_size_base = 1024;
+  BlockBasedTableOptions table_options;
+  table_options.flush_block_policy_factory =
+      std::make_shared<FlushBlockEveryKeyPolicyFactory>();
+  table_options.block_cache = NewLRUCache(8 * 1024 * 1024);
+  table_options.cache_index_and_filter_blocks = true;
+  table_options.pin_l0_filter_and_index_blocks_in_cache = true;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  Reopen(options);
+
+  // Build 4 non-overlapping L1 SSTs (k00_00..k03_09, 1 key per data block).
+  for (int f = 0; f < 4; ++f) {
+    for (int k = 0; k < 10; ++k) {
+      char buf[16];
+      snprintf(buf, sizeof(buf), "k%02d_%02d", f, k);
+      ASSERT_OK(Put(buf, std::string(100, 'v')));
+    }
+    ASSERT_OK(Flush());
+  }
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_EQ(NumTableFilesAtLevel(1), 4);
+
+  // Under kBlockCacheTier:
+  // (a) Evict everything, then warm ONLY ["k03_02", "k03_05"] so "k03_01" is
+  //     NOT cached. Intra-file lower bound "k03_02" must stop without reading
+  //     uncached "k03_01", returning all 4 keys with Status::OK() (parent
+  //     returns Status::Incomplete()).
+  table_options.block_cache->EraseUnRefEntries();
+  {
+    std::string upper = "k03_06";
+    Slice upper_slice(upper);
+    ReadOptions warm_ro;
+    warm_ro.iterate_upper_bound = &upper_slice;
+    std::unique_ptr<Iterator> it(db_->NewIterator(warm_ro));
+    for (it->Seek("k03_02"); it->Valid(); it->Next()) {
+    }
+    ASSERT_OK(it->status());
+  }
+  {
+    std::string lower = "k03_02";
+    Slice lower_slice(lower);
+    ReadOptions ro;
+    ro.iterate_lower_bound = &lower_slice;
+    ro.read_tier = ReadTier::kBlockCacheTier;
+    std::unique_ptr<Iterator> it(db_->NewIterator(ro));
+    int count = 0;
+    for (it->SeekForPrev("k03_05"); it->Valid(); it->Prev()) {
+      ASSERT_GE(it->key().ToString(), lower);
+      ++count;
+    }
+    ASSERT_OK(it->status());
+    ASSERT_EQ(count, 4);
+  }
+
+  // (b) Now widen the warm-up to ["k02_00", "k03_05"] (file 1 stays uncached).
+  //     Cross-file lower bound "k02_00" steps from file 3 into file 2, then
+  //     stops at file 2's lower bound without opening uncached file 1,
+  //     returning all 16 in-range keys with Status::OK().
+  {
+    std::string upper = "k03_06";
+    Slice upper_slice(upper);
+    ReadOptions warm_ro;
+    warm_ro.iterate_upper_bound = &upper_slice;
+    std::unique_ptr<Iterator> it(db_->NewIterator(warm_ro));
+    for (it->Seek("k02_00"); it->Valid(); it->Next()) {
+    }
+    ASSERT_OK(it->status());
+  }
+  {
+    std::string lower = "k02_00";
+    Slice lower_slice(lower);
+    ReadOptions ro;
+    ro.iterate_lower_bound = &lower_slice;
+    ro.read_tier = ReadTier::kBlockCacheTier;
+    std::unique_ptr<Iterator> it(db_->NewIterator(ro));
+    int count = 0;
+    for (it->SeekForPrev("k03_05"); it->Valid(); it->Prev()) {
+      ASSERT_GE(it->key().ToString(), lower);
+      ++count;
+    }
+    ASSERT_OK(it->status());
+    ASSERT_EQ(count, 16);
+  }
+}
+
+TEST_F(DBIteratorTest, BoundedReverseScanRangeDeletions) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.target_file_size_base = 1024;
+  BlockBasedTableOptions table_options;
+  table_options.flush_block_policy_factory =
+      std::make_shared<FlushBlockEveryKeyPolicyFactory>();
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  Reopen(options);
+
+  // Base keys in L2: k00..k39.
+  for (int i = 0; i < 40; ++i) {
+    char buf[16];
+    snprintf(buf, sizeof(buf), "k%02d", i);
+    ASSERT_OK(Put(buf, std::string(80, 'a')));
+  }
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(2);
+  ASSERT_GT(NumTableFilesAtLevel(2), 0);
+
+  // Add three non-overlapping L1 SSTs whose largest keys are range tombstone
+  // ends ("k08", "k25", "k33") sitting over L2 data so LevelIterator walks L1
+  // files bounded by range tombstones:
+  // 1) Completely below lower bound ("k02".."k08")
+  // 2) Straddling lower bound ("k10".."k25") -- starts below "k20", covers
+  //    k20..k24 inside the bounded reverse scan!
+  // 3) Starting at/above lower bound ("k30".."k33")
+  const std::vector<std::pair<std::string, std::string>> range_dels = {
+      {"k02", "k08"}, {"k10", "k25"}, {"k30", "k33"}};
+  for (const auto& rd : range_dels) {
+    ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(),
+                               rd.first, rd.second));
+    ASSERT_OK(Flush());
+    std::vector<LiveFileMetaData> live_files;
+    db_->GetLiveFilesMetaData(&live_files);
+    std::vector<std::string> l0_files;
+    for (const LiveFileMetaData& f : live_files) {
+      if (f.level == 0) {
+        l0_files.push_back(f.name);
+      }
+    }
+    ASSERT_EQ(l0_files.size(), 1U);
+    ASSERT_OK(db_->CompactFiles(CompactionOptions(), l0_files, 1));
+  }
+  ASSERT_EQ(NumTableFilesAtLevel(1), 3);
+  ASSERT_GT(NumTableFilesAtLevel(2), 0);
+  // Add a newer point key in L0 inside the straddling tombstone ("k22").
+  ASSERT_OK(Put("k22", "new_v22"));
+  ASSERT_OK(Flush());
+
+  // Collect full ground truth via unbounded forward scan.
+  std::vector<std::pair<std::string, std::string>> all_kv;
+  {
+    std::unique_ptr<Iterator> it(db_->NewIterator(ReadOptions()));
+    for (it->SeekToFirst(); it->Valid(); it->Next()) {
+      all_kv.emplace_back(it->key().ToString(), it->value().ToString());
+    }
+    ASSERT_OK(it->status());
+  }
+
+  const std::vector<std::string> lowers = {"k00", "k08", "k15", "k20", "k22",
+                                           "k25", "k30", "k33", "k39", "k99"};
+  const std::vector<std::string> targets = {"k05", "k19", "k22", "k24",
+                                            "k31", "k39", "k99"};
+  for (const std::string& lower : lowers) {
+    Slice lower_slice(lower);
+    ReadOptions ro;
+    ro.iterate_lower_bound = &lower_slice;
+
+    std::vector<std::pair<std::string, std::string>> expected_rev;
+    for (auto rit = all_kv.rbegin(); rit != all_kv.rend(); ++rit) {
+      if (rit->first >= lower) {
+        expected_rev.push_back(*rit);
+      }
+    }
+
+    // SeekToLast + Prev
+    std::vector<std::pair<std::string, std::string>> actual;
+    {
+      std::unique_ptr<Iterator> it(db_->NewIterator(ro));
+      for (it->SeekToLast(); it->Valid(); it->Prev()) {
+        actual.emplace_back(it->key().ToString(), it->value().ToString());
+      }
+      ASSERT_OK(it->status());
+    }
+    ASSERT_EQ(actual, expected_rev) << "SeekToLast lower=" << lower;
+
+    // SeekForPrev from several targets (including inside deleted ranges)
+    for (const std::string& target : targets) {
+      std::vector<std::pair<std::string, std::string>> expected_sfp;
+      for (const auto& kv : expected_rev) {
+        if (kv.first <= target) {
+          expected_sfp.push_back(kv);
+        }
+      }
+      actual.clear();
+      std::unique_ptr<Iterator> it(db_->NewIterator(ro));
+      for (it->SeekForPrev(target); it->Valid(); it->Prev()) {
+        actual.emplace_back(it->key().ToString(), it->value().ToString());
+      }
+      ASSERT_OK(it->status());
+      ASSERT_EQ(actual, expected_sfp)
+          << "SeekForPrev target=" << target << " lower=" << lower;
+    }
+  }
+}
+
+TEST_F(DBIteratorTest, BoundedReverseScanReverseComparator) {
+  Options options = CurrentOptions();
+  options.comparator = ReverseBytewiseComparator();
+  options.disable_auto_compactions = true;
+  options.target_file_size_base = 1024;
+  options.statistics = CreateDBStatistics();
+  BlockBasedTableOptions table_options;
+  table_options.flush_block_policy_factory =
+      std::make_shared<FlushBlockEveryKeyPolicyFactory>();
+  table_options.block_cache = NewLRUCache(8 * 1024 * 1024);
+  table_options.cache_index_and_filter_blocks = true;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  DestroyAndReopen(options);
+
+  // Create 8 L1 SSTs under ReverseBytewiseComparator (largest-in-reverse is
+  // smallest bytewise, i.e., "k00_00" is in the last file).
+  for (int f = 0; f < 8; ++f) {
+    for (int k = 0; k < 15; ++k) {
+      char buf[16];
+      snprintf(buf, sizeof(buf), "k%02d_%02d", f, k);
+      ASSERT_OK(Put(buf, std::string(100, 'r')));
+    }
+    ASSERT_OK(Flush());
+  }
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_GE(NumTableFilesAtLevel(1), 6);
+
+  // Ground truth via unbounded forward scan (already in reverse-bytewise
+  // order).
+  std::vector<std::string> all_keys;
+  {
+    std::unique_ptr<Iterator> it(db_->NewIterator(ReadOptions()));
+    for (it->SeekToFirst(); it->Valid(); it->Next()) {
+      all_keys.push_back(it->key().ToString());
+    }
+    ASSERT_OK(it->status());
+  }
+
+  const Comparator* cmp = ReverseBytewiseComparator();
+  auto index_accesses = [&]() {
+    return options.statistics->getTickerCount(BLOCK_CACHE_INDEX_HIT) +
+           options.statistics->getTickerCount(BLOCK_CACHE_INDEX_MISS);
+  };
+
+  // Bounded reverse scan in the last file (smallest bytewise keys "k00_02"..
+  // "k00_10"): in reverse order, lower="k00_10" < "k00_02" (target).
+  {
+    std::string lower = "k00_10";
+    Slice lower_slice(lower);
+    ReadOptions ro;
+    ro.iterate_lower_bound = &lower_slice;
+    ASSERT_OK(options.statistics->Reset());
+    std::vector<std::string> actual;
+    {
+      std::unique_ptr<Iterator> it(db_->NewIterator(ro));
+      for (it->SeekForPrev("k00_02"); it->Valid(); it->Prev()) {
+        actual.push_back(it->key().ToString());
+      }
+      ASSERT_OK(it->status());
+    }
+    std::vector<std::string> expected;
+    for (auto rit = all_keys.rbegin(); rit != all_keys.rend(); ++rit) {
+      if (cmp->Compare(*rit, lower) >= 0 && cmp->Compare(*rit, "k00_02") <= 0) {
+        expected.push_back(*rit);
+      }
+    }
+    ASSERT_EQ(actual, expected);
+    ASSERT_EQ(actual.size(), 9U);
+    // Must not walk back through earlier L1 files.
+    EXPECT_EQ(index_accesses(), 1U);
+  }
+
+  // Empty bounded reverse seek (target strictly below lower in reverse order):
+  // e.g., lower="k00_05", SeekForPrev("k00_06") (since cmp("k00_06", "k00_05")
+  // < 0). Must return empty with at most 1 index access.
+  {
+    std::string lower = "k00_05";
+    Slice lower_slice(lower);
+    ReadOptions ro;
+    ro.iterate_lower_bound = &lower_slice;
+    ASSERT_OK(options.statistics->Reset());
+    {
+      std::unique_ptr<Iterator> it(db_->NewIterator(ro));
+      it->SeekForPrev("k00_06");
+      ASSERT_FALSE(it->Valid());
+      ASSERT_OK(it->status());
+    }
+    EXPECT_LE(index_accesses(), 1U);
+  }
+}
+
+TEST_F(DBIteratorTest, BoundedReverseScanWithTimestamps) {
+  for (BlockBasedTableOptions::IndexType index_type :
+       {BlockBasedTableOptions::kBinarySearch,
+        BlockBasedTableOptions::kBinarySearchWithFirstKey}) {
+    Options options = CurrentOptions();
+    options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+    options.disable_auto_compactions = true;
+    options.target_file_size_base = 1024;
+    BlockBasedTableOptions table_options;
+    table_options.index_type = index_type;
+    table_options.flush_block_policy_factory =
+        std::make_shared<FlushBlockEveryKeyPolicyFactory>();
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+
+    auto encode_ts = [](uint64_t ts) {
+      std::string s;
+      PutFixed64(&s, ts);
+      return s;
+    };
+
+    for (uint64_t ts : {10ULL, 20ULL, 30ULL}) {
+      std::string ts_str = encode_ts(ts);
+      for (int i = 0; i < 30; ++i) {
+        char buf[16];
+        snprintf(buf, sizeof(buf), "tk%02d", i);
+        if (ts == 20 && i % 3 == 0) {
+          ASSERT_OK(db_->Delete(WriteOptions(), db_->DefaultColumnFamily(), buf,
+                                ts_str));
+        } else {
+          ASSERT_OK(
+              db_->Put(WriteOptions(), db_->DefaultColumnFamily(), buf, ts_str,
+                       "val_" + std::to_string(i) + "_" + std::to_string(ts)));
+        }
+      }
+      ASSERT_OK(Flush());
+    }
+    ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+
+    for (uint64_t read_ts : {10ULL, 20ULL, 30ULL}) {
+      std::string ts_str = encode_ts(read_ts);
+      Slice ts_slice(ts_str);
+      ReadOptions base_ro;
+      base_ro.timestamp = &ts_slice;
+
+      std::vector<std::pair<std::string, std::string>> all_kv;
+      {
+        std::unique_ptr<Iterator> it(db_->NewIterator(base_ro));
+        for (it->SeekToFirst(); it->Valid(); it->Next()) {
+          all_kv.emplace_back(it->key().ToString(), it->value().ToString());
+        }
+        ASSERT_OK(it->status());
+      }
+
+      std::string lower = "tk10";
+      std::string upper = "tk24";
+      Slice lower_slice(lower);
+      Slice upper_slice(upper);
+      ReadOptions ro = base_ro;
+      ro.iterate_lower_bound = &lower_slice;
+      ro.iterate_upper_bound = &upper_slice;
+
+      std::vector<std::pair<std::string, std::string>> expected_rev;
+      for (auto rit = all_kv.rbegin(); rit != all_kv.rend(); ++rit) {
+        if (rit->first >= lower && rit->first < upper) {
+          expected_rev.push_back(*rit);
+        }
+      }
+
+      std::vector<std::pair<std::string, std::string>> actual;
+      {
+        std::unique_ptr<Iterator> it(db_->NewIterator(ro));
+        for (it->SeekForPrev("tk23"); it->Valid(); it->Prev()) {
+          actual.emplace_back(it->key().ToString(), it->value().ToString());
+        }
+        ASSERT_OK(it->status());
+      }
+      ASSERT_EQ(actual, expected_rev);
+
+      // Bounded forward Seek beyond upper bound must be invalid.
+      {
+        std::unique_ptr<Iterator> it(db_->NewIterator(ro));
+        it->Seek("tk25");
+        ASSERT_FALSE(it->Valid());
+        ASSERT_OK(it->status());
+      }
+    }
+  }
+}
+
+TEST_F(DBIteratorTest, BoundedScanEmptyAndBoundaryMatrix) {
+  for (BlockBasedTableOptions::IndexType index_type :
+       {BlockBasedTableOptions::kBinarySearch,
+        BlockBasedTableOptions::kBinarySearchWithFirstKey}) {
+    for (BlockBasedTableOptions::IndexShorteningMode shortening :
+         {BlockBasedTableOptions::IndexShorteningMode::kShortenSeparators,
+          BlockBasedTableOptions::IndexShorteningMode::kNoShortening}) {
+      Options options = CurrentOptions();
+      options.disable_auto_compactions = true;
+      options.target_file_size_base = 1024;
+      BlockBasedTableOptions table_options;
+      table_options.index_type = index_type;
+      table_options.index_shortening = shortening;
+      table_options.block_size = 256;
+      options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+      DestroyAndReopen(options);
+
+      // Build keys with gaps (000, 004, 008, ..., 196), multi-version updates,
+      // point deletes, and a snapshot across L1 + L0.
+      for (int i = 0; i < 50; ++i) {
+        char buf[16];
+        snprintf(buf, sizeof(buf), "k%03d", i * 4);
+        ASSERT_OK(Put(buf, std::string(64, 'a')));
+      }
+      ASSERT_OK(Flush());
+      ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+      const Snapshot* snap = db_->GetSnapshot();
+      for (int i = 0; i < 50; i += 5) {
+        char buf[16];
+        snprintf(buf, sizeof(buf), "k%03d", i * 4);
+        if (i % 10 == 0) {
+          ASSERT_OK(Delete(buf));
+        } else {
+          ASSERT_OK(Put(buf, std::string(64, 'b')));
+        }
+      }
+      ASSERT_OK(Flush());
+
+      for (const Snapshot* s : {static_cast<const Snapshot*>(nullptr), snap}) {
+        ReadOptions base_ro;
+        base_ro.snapshot = s;
+        std::vector<std::pair<std::string, std::string>> all_kv;
+        {
+          std::unique_ptr<Iterator> it(db_->NewIterator(base_ro));
+          for (it->SeekToFirst(); it->Valid(); it->Next()) {
+            all_kv.emplace_back(it->key().ToString(), it->value().ToString());
+          }
+          ASSERT_OK(it->status());
+        }
+
+        // Test ranges: empty before all, empty inside gap, single key,
+        // multi-block, empty after all.
+        const std::vector<std::pair<std::string, std::string>> ranges = {
+            {"a000", "a999"}, {"k001", "k003"}, {"k040", "k041"},
+            {"k041", "k043"}, {"k060", "k120"}, {"k196", "k200"},
+            {"k197", "k250"},
+        };
+        for (const std::pair<std::string, std::string>& r : ranges) {
+          Slice lower_slice(r.first);
+          Slice upper_slice(r.second);
+          ReadOptions ro = base_ro;
+          ro.iterate_lower_bound = &lower_slice;
+          ro.iterate_upper_bound = &upper_slice;
+
+          std::vector<std::pair<std::string, std::string>> exp_fwd;
+          for (const auto& kv : all_kv) {
+            if (kv.first >= r.first && kv.first < r.second) {
+              exp_fwd.push_back(kv);
+            }
+          }
+          std::vector<std::pair<std::string, std::string>> exp_rev(
+              exp_fwd.rbegin(), exp_fwd.rend());
+
+          // SeekToLast + Prev
+          std::vector<std::pair<std::string, std::string>> got;
+          {
+            std::unique_ptr<Iterator> it(db_->NewIterator(ro));
+            for (it->SeekToLast(); it->Valid(); it->Prev()) {
+              got.emplace_back(it->key().ToString(), it->value().ToString());
+            }
+            ASSERT_OK(it->status());
+          }
+          ASSERT_EQ(got, exp_rev);
+
+          // SeekForPrev(upper) + Prev, and direction switch (Prev -> Next ->
+          // Prev) when non-empty.
+          got.clear();
+          {
+            std::unique_ptr<Iterator> it(db_->NewIterator(ro));
+            it->SeekForPrev(r.second);
+            while (it->Valid() && it->key().ToString() >= r.second) {
+              it->Prev();
+            }
+            if (it->Valid()) {
+              std::string top_k = it->key().ToString();
+              it->Prev();
+              if (it->Valid()) {
+                it->Next();
+                ASSERT_TRUE(it->Valid());
+                ASSERT_EQ(it->key().ToString(), top_k);
+              } else {
+                it->SeekForPrev(top_k);
+              }
+            }
+            for (; it->Valid(); it->Prev()) {
+              got.emplace_back(it->key().ToString(), it->value().ToString());
+            }
+            ASSERT_OK(it->status());
+          }
+          ASSERT_EQ(got, exp_rev);
+
+          // Forward Seek(lower) + Next
+          got.clear();
+          {
+            std::unique_ptr<Iterator> it(db_->NewIterator(ro));
+            for (it->Seek(r.first); it->Valid(); it->Next()) {
+              got.emplace_back(it->key().ToString(), it->value().ToString());
+            }
+            ASSERT_OK(it->status());
+          }
+          ASSERT_EQ(got, exp_fwd);
+        }
+      }
+      db_->ReleaseSnapshot(snap);
+    }
+  }
 }
 
 }  // namespace ROCKSDB_NAMESPACE
